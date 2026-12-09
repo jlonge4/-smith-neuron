@@ -47,7 +47,7 @@ def plan(prog: Program, align: int = 512) -> Plan:
         w = writers[t.name][0]
         w_anc = anc[w]
 
-        def free_for_me(other):
+        def free_for_me(other, w_anc=w_anc):
             users = set(writers[other]) | set(readers[other])
             return all(u in w_anc for u in users)
 

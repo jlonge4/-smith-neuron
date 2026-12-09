@@ -85,8 +85,8 @@ class Entitlement:
         lines = [
             f"Entitlement of {self.program} on {self.hw}  context={self.context}",
             f"  roofs: {self.roof_sources}",
-            f"  floor_ideal       {self.floor_ideal*1e6:10.1f} us   (W={self.w_total/1e9:.3f} GFLOP, "
-            f"mandatory Q={self.q_mandatory/1e9:.3f} GB, collectives {self.t_collectives*1e6:.1f} us)",
+            (f"  floor_ideal       {self.floor_ideal*1e6:10.1f} us   (W={self.w_total/1e9:.3f} GFLOP, "
+             f"mandatory Q={self.q_mandatory/1e9:.3f} GB, collectives {self.t_collectives*1e6:.1f} us)"),
             f"  floor_as_written  {self.floor_as_written*1e6:10.1f} us   (sum of node floors, no cross-node overlap)",
             f"  structure headroom {(self.floor_as_written-self.floor_ideal)*1e6:9.1f} us   (fix Q: fuse / keep resident)",
             "  by kernel (sum of node floors):",

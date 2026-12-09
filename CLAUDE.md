@@ -42,7 +42,9 @@ review is done by a subagent that did not write the change.
 usmith programs  campaigns/<c>                         # verify + summarize bucket programs
 usmith entitle   campaigns/<c> --phase decode --bucket 1 --kv-len 2048 [--node-times n.json]
 usmith lower     campaigns/<c> --phase decode --bucket 1 -o build/step_decode_1.py
-usmith serve     campaigns/<c> --executor nrtpy --manifest build/manifest.json --model-path /models/Qwen3-8B
+usmith export    campaigns/<c> --model-path /models/Qwen3-8B -o build/     # manifest + per-rank weights
+(cd rust/usmith-serve && cargo run --release --features neuron -- --executor nrt --manifest ../../build/manifest.json)
+(cd rust/usmith-serve && USMITH_PYTHON=$(which python) cargo test -- --include-ignored)   # engine tests + parity
 usmith bench     --url ... --label usmith --cores 4 --concurrency 1 --isl 1024 --osl 512
 usmith pareto    results.jsonl --engine usmith --baselines vllm-neuron sglang-neuron
 usmith gates     campaigns/<c> [--milestone] [--review-passed yes --review-notes "..."]

@@ -1,0 +1,616 @@
+//! Serving runtime: requests, KV pages, bucketed steps.
+//!
+//! Same default policy as `usmith/runtime/engine.py` (the parity test checks
+//! it token for token):
+//!
+//! * KV pages from a free list; page 0 is a scratch page that padded rows write to.
+//! * Prefill priority with chunking: while a request is waiting and pages
+//!   allow, run one prefill chunk (one request per step, front-padded to a
+//!   bucket so the last real token is the last row). Otherwise decode every
+//!   running request in one step, padded to a decode bucket.
+//! * Greedy sampling on device (the step program's argmax); EOS optional.
+//!
+//! Every step records host time and executor time, so a campaign can see how
+//! much of a step is runtime overhead versus device work (`/stats`).
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use serde::Serialize;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::config::Layout;
+use crate::executor::{Executor, Phase, StepInputs};
+
+/// What a request's stream receives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Token(i32),
+    Done,
+    Error(String),
+}
+
+pub type Sink = UnboundedSender<Event>;
+
+pub struct PageAllocator {
+    free: VecDeque<i32>,
+}
+
+impl PageAllocator {
+    pub fn new(num_pages: usize) -> Self {
+        PageAllocator {
+            free: (1..num_pages as i32).collect(),
+        } // page 0 = scratch
+    }
+    pub fn alloc(&mut self, n: usize) -> Option<Vec<i32>> {
+        if n > self.free.len() {
+            return None;
+        }
+        Some(self.free.drain(..n).collect())
+    }
+    pub fn release(&mut self, pages: &[i32]) {
+        self.free.extend(pages.iter().copied());
+    }
+    pub fn free_count(&self) -> usize {
+        self.free.len()
+    }
+}
+
+pub struct Request {
+    pub rid: u64,
+    pub prompt: Vec<i32>,
+    pub max_tokens: usize,
+    pub ignore_eos: bool,
+    pub sink: Option<Sink>,
+    pages: Vec<i32>,
+    prefilled: usize,
+    pub output: Vec<i32>,
+}
+
+impl Request {
+    /// Tokens whose KV is in the cache.
+    fn kv_len(&self) -> usize {
+        self.prefilled + self.output.len().saturating_sub(1)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StepRecord {
+    pub kind: &'static str,
+    pub bucket: usize,
+    pub real: usize,
+    pub t_host_us: f64,
+    pub t_exec_us: f64,
+}
+
+/// Step records shared with the server's `/stats`.
+#[derive(Default)]
+pub struct StepLog {
+    pub records: Vec<StepRecord>,
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+impl StepLog {
+    /// Same fields as the Python engine's `stats()`.
+    pub fn stats(&self) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
+        for kind in ["prefill", "decode"] {
+            let rs: Vec<&StepRecord> = self.records.iter().filter(|r| r.kind == kind).collect();
+            if rs.is_empty() {
+                continue;
+            }
+            let mut h: Vec<f64> = rs.iter().map(|r| r.t_host_us).collect();
+            let mut e: Vec<f64> = rs.iter().map(|r| r.t_exec_us).collect();
+            let (hs, es): (f64, f64) = (h.iter().sum(), e.iter().sum());
+            let real: usize = rs.iter().map(|r| r.real).sum();
+            let padded: usize = rs.iter().map(|r| r.bucket).sum();
+            out.insert(
+                kind.to_string(),
+                serde_json::json!({
+                    "steps": rs.len(),
+                    "host_us_p50": median(&mut h),
+                    "exec_us_p50": median(&mut e),
+                    "host_fraction": hs / (hs + es),
+                    "pad_fraction": 1.0 - real as f64 / padded as f64,
+                }),
+            );
+        }
+        serde_json::Value::Object(out)
+    }
+}
+
+/// Validation shared by the server and `Engine::submit`.
+pub fn validate(layout: &Layout, prompt: &[i32], max_tokens: usize) -> Result<()> {
+    if prompt.is_empty() {
+        bail!("empty prompt");
+    }
+    if prompt.len() + max_tokens > layout.max_model_len() {
+        bail!("prompt+max_tokens exceeds max_model_len={}", layout.max_model_len());
+    }
+    Ok(())
+}
+
+/// Commands from the server to the engine thread.
+pub enum Cmd {
+    Submit {
+        prompt: Vec<i32>,
+        max_tokens: usize,
+        ignore_eos: bool,
+        sink: Sink,
+    },
+    Shutdown,
+}
+
+pub struct Engine {
+    ex: Box<dyn Executor>,
+    lay: Layout,
+    decode_buckets: Vec<usize>,
+    prefill_buckets: Vec<usize>,
+    max_running: usize,
+    eos_id: Option<i32>,
+    pages: PageAllocator,
+    waiting: VecDeque<Request>,
+    running: Vec<Request>,
+    next_rid: u64,
+    /// Outputs of finished requests that had no sink (tests, batch runs).
+    pub completed: Vec<(u64, Vec<i32>)>,
+    pub log: Arc<Mutex<StepLog>>,
+    // step input buffers, reused across steps
+    b_tokens: Vec<i32>,
+    b_positions: Vec<i32>,
+    b_slots: Vec<i32>,
+    b_tables: Vec<i32>,
+    b_lens: Vec<i32>,
+}
+
+/// Index of the first bucket >= n (Python `bisect_left`).
+fn bisect_left(buckets: &[usize], n: usize) -> usize {
+    buckets.partition_point(|&b| b < n)
+}
+
+impl Engine {
+    pub fn new(
+        ex: Box<dyn Executor>,
+        lay: Layout,
+        mut decode_buckets: Vec<usize>,
+        mut prefill_buckets: Vec<usize>,
+        max_running: Option<usize>,
+        eos_id: Option<i32>,
+    ) -> Self {
+        decode_buckets.sort_unstable();
+        prefill_buckets.sort_unstable();
+        let largest = *decode_buckets.last().expect("no decode buckets");
+        assert!(!prefill_buckets.is_empty(), "no prefill buckets");
+        let max_running = max_running.unwrap_or(largest).min(largest);
+        Engine {
+            ex,
+            pages: PageAllocator::new(lay.num_pages),
+            lay,
+            decode_buckets,
+            prefill_buckets,
+            max_running,
+            eos_id,
+            waiting: VecDeque::new(),
+            running: Vec::new(),
+            next_rid: 0,
+            completed: Vec::new(),
+            log: Arc::new(Mutex::new(StepLog::default())),
+            b_tokens: Vec::new(),
+            b_positions: Vec::new(),
+            b_slots: Vec::new(),
+            b_tables: Vec::new(),
+            b_lens: Vec::new(),
+        }
+    }
+
+    // ------------------------------------------------------------ API
+    pub fn submit(&mut self, prompt: Vec<i32>, max_tokens: usize, ignore_eos: bool, sink: Option<Sink>) -> Result<u64> {
+        if let Err(e) = validate(&self.lay, &prompt, max_tokens) {
+            if let Some(s) = &sink {
+                let _ = s.send(Event::Error(e.to_string()));
+            }
+            return Err(e);
+        }
+        let rid = self.next_rid;
+        self.next_rid += 1;
+        self.waiting.push_back(Request {
+            rid,
+            prompt,
+            max_tokens,
+            ignore_eos,
+            sink,
+            pages: Vec::new(),
+            prefilled: 0,
+            output: Vec::new(),
+        });
+        Ok(rid)
+    }
+
+    pub fn idle(&self) -> bool {
+        self.waiting.is_empty() && self.running.is_empty()
+    }
+
+    pub fn free_pages(&self) -> usize {
+        self.pages.free_count()
+    }
+
+    // ------------------------------------------------------------ helpers
+    fn slot(page_size: usize, pages: &[i32], pos: usize) -> i32 {
+        pages[pos / page_size] * page_size as i32 + (pos % page_size) as i32
+    }
+
+    fn ensure_pages(pages: &mut PageAllocator, page_size: usize, r: &mut Request, upto_tokens: usize) -> bool {
+        let need = upto_tokens.div_ceil(page_size) as isize - r.pages.len() as isize;
+        if need <= 0 {
+            return true;
+        }
+        match pages.alloc(need as usize) {
+            Some(got) => {
+                r.pages.extend(got);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn write_block_table(dst: &mut [i32], r: &Request) {
+        dst.fill(0);
+        dst[..r.pages.len()].copy_from_slice(&r.pages);
+    }
+
+    /// Append a token; returns true if the request is now finished.
+    fn emit(eos_id: Option<i32>, r: &mut Request, tok: i32) -> bool {
+        r.output.push(tok);
+        if let Some(s) = &r.sink {
+            let _ = s.send(Event::Token(tok));
+        }
+        r.output.len() >= r.max_tokens || (!r.ignore_eos && eos_id == Some(tok))
+    }
+
+    fn finish(&mut self, mut r: Request) {
+        self.pages.release(&std::mem::take(&mut r.pages));
+        finished_hold(&mut self.completed, r);
+    }
+
+    // ------------------------------------------------------------ steps
+    /// One scheduling step. `Ok(None)` means nothing could run.
+    pub fn step(&mut self) -> Result<Option<StepRecord>> {
+        let t0 = Instant::now();
+        if !self.waiting.is_empty()
+            && self.running.len() < self.max_running
+            && let Some(rec) = self.prefill_step(t0)?
+        {
+            return Ok(Some(rec));
+        }
+        if !self.running.is_empty() {
+            return self.decode_step(t0);
+        }
+        Ok(None)
+    }
+
+    fn record(&self, rec: StepRecord) -> StepRecord {
+        self.log.lock().unwrap().records.push(rec.clone());
+        rec
+    }
+
+    fn prefill_step(&mut self, t0: Instant) -> Result<Option<StepRecord>> {
+        let ps = self.lay.page_size;
+        let mpp = self.lay.max_pages_per_seq;
+        let r = self.waiting.front_mut().unwrap();
+        let remaining = r.prompt.len() - r.prefilled;
+        let i = bisect_left(&self.prefill_buckets, remaining).min(self.prefill_buckets.len() - 1);
+        let bucket = self.prefill_buckets[i];
+        let n = remaining.min(bucket);
+        if !Self::ensure_pages(&mut self.pages, ps, r, r.prefilled + n + 1) {
+            return Ok(None); // wait for pages to free up
+        }
+        let start = r.prefilled;
+        let pad = bucket - n;
+        self.b_tokens.clear();
+        self.b_tokens.resize(bucket, 0);
+        self.b_tokens[pad..].copy_from_slice(&r.prompt[start..start + n]);
+        self.b_positions.clear();
+        self.b_positions.resize(bucket, start as i32);
+        self.b_slots.clear();
+        self.b_slots.resize(bucket, 0); // padded rows -> scratch slot 0
+        for k in 0..n {
+            self.b_positions[pad + k] = (start + k) as i32;
+            self.b_slots[pad + k] = Self::slot(ps, &r.pages, start + k);
+        }
+        self.b_tables.resize(mpp, 0);
+        Self::write_block_table(&mut self.b_tables[..mpp], r);
+        let t1 = Instant::now();
+        let out = self.ex.run(
+            Phase::Prefill,
+            bucket,
+            &StepInputs {
+                tokens: &self.b_tokens,
+                positions: &self.b_positions,
+                slots: &self.b_slots,
+                block_tables: &self.b_tables[..mpp],
+                seq_lens: None,
+            },
+        )?;
+        let t2 = Instant::now();
+        let r = self.waiting.front_mut().unwrap();
+        r.prefilled += n;
+        if r.prefilled == r.prompt.len() {
+            let mut r = self.waiting.pop_front().unwrap();
+            if Self::emit(self.eos_id, &mut r, out[0]) {
+                self.finish(r);
+            } else {
+                self.running.push(r);
+            }
+        }
+        let host = (t1 - t0) + t2.elapsed();
+        let rec = StepRecord {
+            kind: "prefill",
+            bucket,
+            real: n,
+            t_host_us: host.as_secs_f64() * 1e6,
+            t_exec_us: (t2 - t1).as_secs_f64() * 1e6,
+        };
+        Ok(Some(self.record(rec)))
+    }
+
+    fn decode_step(&mut self, t0: Instant) -> Result<Option<StepRecord>> {
+        let ps = self.lay.page_size;
+        let mpp = self.lay.max_pages_per_seq;
+        let mut batch: Vec<usize> = Vec::with_capacity(self.running.len());
+        for (idx, r) in self.running.iter_mut().enumerate() {
+            let need = r.kv_len() + 1;
+            if Self::ensure_pages(&mut self.pages, ps, r, need) {
+                batch.push(idx);
+            }
+        }
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        let b = batch.len();
+        let bucket = self.decode_buckets[bisect_left(&self.decode_buckets, b)];
+        for v in [&mut self.b_tokens, &mut self.b_positions, &mut self.b_slots] {
+            v.clear();
+            v.resize(bucket, 0);
+        }
+        self.b_lens.clear();
+        self.b_lens.resize(bucket, 1);
+        self.b_tables.clear();
+        self.b_tables.resize(bucket * mpp, 0);
+        for (j, &idx) in batch.iter().enumerate() {
+            let r = &self.running[idx];
+            let p = r.kv_len();
+            self.b_tokens[j] = *r.output.last().unwrap();
+            self.b_positions[j] = p as i32;
+            self.b_slots[j] = Self::slot(ps, &r.pages, p);
+            Self::write_block_table(&mut self.b_tables[j * mpp..(j + 1) * mpp], r);
+            self.b_lens[j] = p as i32 + 1;
+        }
+        let t1 = Instant::now();
+        let nxt = self.ex.run(
+            Phase::Decode,
+            bucket,
+            &StepInputs {
+                tokens: &self.b_tokens,
+                positions: &self.b_positions,
+                slots: &self.b_slots,
+                block_tables: &self.b_tables,
+                seq_lens: Some(&self.b_lens),
+            },
+        )?;
+        let t2 = Instant::now();
+        // Emit in batch order; finished requests release their pages in that
+        // order (same as Python), then leave `running` with order preserved.
+        let mut finished = Vec::new();
+        for (j, &idx) in batch.iter().enumerate() {
+            if Self::emit(self.eos_id, &mut self.running[idx], nxt[j]) {
+                finished.push(idx);
+            }
+        }
+        for &idx in &finished {
+            let pages = std::mem::take(&mut self.running[idx].pages);
+            self.pages.release(&pages);
+        }
+        for &idx in finished.iter().rev() {
+            let r = self.running.remove(idx);
+            finished_hold(&mut self.completed, r);
+        }
+        let host = (t1 - t0) + t2.elapsed();
+        let rec = StepRecord {
+            kind: "decode",
+            bucket,
+            real: b,
+            t_host_us: host.as_secs_f64() * 1e6,
+            t_exec_us: (t2 - t1).as_secs_f64() * 1e6,
+        };
+        Ok(Some(self.record(rec)))
+    }
+
+    /// Fail every queued and running request (executor error) and free their pages.
+    fn fail_all(&mut self, msg: &str) {
+        let all: Vec<Request> = self.waiting.drain(..).chain(self.running.drain(..)).collect();
+        for r in all {
+            self.pages.release(&r.pages);
+            if let Some(s) = &r.sink {
+                let _ = s.send(Event::Error(msg.to_string()));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ loops
+    pub fn run_until_idle(&mut self, max_steps: usize) -> Result<()> {
+        for _ in 0..max_steps {
+            if self.idle() {
+                return Ok(());
+            }
+            if self.step()?.is_none() && self.idle() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The engine thread: take commands, step while there is work.
+    pub fn serve(mut self, rx: Receiver<Cmd>) {
+        loop {
+            // Drain pending commands without blocking; block briefly when idle.
+            loop {
+                let cmd = if self.idle() {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(c) => c,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                } else {
+                    match rx.try_recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    }
+                };
+                match cmd {
+                    Cmd::Submit {
+                        prompt,
+                        max_tokens,
+                        ignore_eos,
+                        sink,
+                    } => {
+                        let _ = self.submit(prompt, max_tokens, ignore_eos, Some(sink));
+                    }
+                    Cmd::Shutdown => return,
+                }
+            }
+            if let Err(e) = self.step() {
+                eprintln!("usmith-serve: step failed, failing in-flight requests: {e:#}");
+                self.fail_all(&format!("step failed: {e:#}"));
+            }
+        }
+    }
+}
+
+/// Finish a request removed from `running` (pages already released).
+fn finished_hold(completed: &mut Vec<(u64, Vec<i32>)>, mut r: Request) {
+    match &r.sink {
+        Some(s) => {
+            let _ = s.send(Event::Done);
+        }
+        None => completed.push((r.rid, std::mem::take(&mut r.output))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// (phase, bucket, tokens, positions, slots) of every step.
+    type Calls = Arc<StdMutex<Vec<(Phase, usize, Vec<i32>, Vec<i32>, Vec<i32>)>>>;
+
+    /// Records every step's inputs; next token = (last token * 7 + position + 1) % 97.
+    struct Fake {
+        log: Calls,
+    }
+    impl Executor for Fake {
+        fn run(&mut self, phase: Phase, bucket: usize, i: &StepInputs) -> Result<Vec<i32>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((phase, bucket, i.tokens.to_vec(), i.positions.to_vec(), i.slots.to_vec()));
+            let rows: Vec<usize> = match phase {
+                Phase::Prefill => vec![bucket - 1],
+                Phase::Decode => (0..bucket).collect(),
+            };
+            Ok(rows
+                .iter()
+                .map(|&k| (i.tokens[k] * 7 + i.positions[k] + 1) % 97)
+                .collect())
+        }
+    }
+
+    fn lay() -> Layout {
+        Layout {
+            page_size: 4,
+            num_pages: 16,
+            max_pages_per_seq: 8,
+        }
+    }
+
+    fn engine(decode: Vec<usize>, prefill: Vec<usize>) -> (Engine, Calls) {
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        (
+            Engine::new(Box::new(Fake { log: log.clone() }), lay(), decode, prefill, None, None),
+            log,
+        )
+    }
+
+    #[test]
+    fn prefill_front_pads_and_chunks() {
+        let (mut e, log) = engine(vec![1], vec![4, 8]);
+        e.submit((1..=11).collect(), 2, true, None).unwrap();
+        e.run_until_idle(100).unwrap();
+        let l = log.lock().unwrap();
+        // 11 tokens: first chunk fills bucket 8, then 3 tokens front-padded into bucket 4.
+        assert_eq!((l[0].0, l[0].1), (Phase::Prefill, 8));
+        assert_eq!(l[0].2, (1..=8).collect::<Vec<_>>());
+        assert_eq!((l[1].0, l[1].1), (Phase::Prefill, 4));
+        assert_eq!(l[1].2, vec![0, 9, 10, 11]);
+        assert_eq!(l[1].3, vec![8, 8, 9, 10]); // pad rows carry the chunk start position
+        assert_eq!(l[1].4[0], 0); // pad row -> scratch slot 0
+        assert_eq!(l[2].0, Phase::Decode);
+        assert_eq!(l[2].3, vec![11]); // decode position = prompt length
+        assert_eq!(e.completed[0].1.len(), 2);
+        assert_eq!(e.free_pages(), 15); // everything released (page 0 is scratch)
+    }
+
+    #[test]
+    fn decode_batches_and_pads_to_bucket() {
+        let (mut e, log) = engine(vec![1, 2, 4], vec![4]);
+        for p in [vec![1, 2], vec![3], vec![4, 5, 6]] {
+            e.submit(p, 3, true, None).unwrap();
+        }
+        e.run_until_idle(100).unwrap();
+        let l = log.lock().unwrap();
+        let decodes: Vec<usize> = l.iter().filter(|s| s.0 == Phase::Decode).map(|s| s.1).collect();
+        // all three prefill first (prefill priority), then decode 3 rows padded to bucket 4
+        assert_eq!(&l.iter().take(3).map(|s| s.0).collect::<Vec<_>>(), &[Phase::Prefill; 3]);
+        assert!(decodes.iter().all(|&b| b == 4));
+        assert_eq!(decodes.len(), 2); // 3 tokens each: 1 from prefill + 2 decodes
+        assert_eq!(e.completed.len(), 3);
+        assert_eq!(e.free_pages(), 15);
+    }
+
+    #[test]
+    fn max_running_caps_batch_and_validate_rejects() {
+        let (mut e, _) = engine(vec![1], vec![4]);
+        assert!(e.submit(vec![], 1, true, None).is_err());
+        assert!(e.submit(vec![1; 30], 3, true, None).is_err()); // 33 > 4*8
+        e.submit(vec![1], 1, true, None).unwrap();
+        e.submit(vec![2], 2, true, None).unwrap();
+        e.run_until_idle(100).unwrap();
+        let lens: Vec<usize> = e.completed.iter().map(|c| c.1.len()).collect();
+        assert_eq!(lens, vec![1, 2]);
+        let s = e.log.lock().unwrap().stats();
+        assert_eq!(s["prefill"]["steps"], 2);
+        assert_eq!(s["decode"]["steps"], 1);
+    }
+
+    #[test]
+    fn eos_stops_when_not_ignored() {
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        // prompt [5]: prefill emits (5*7+0+1)%97 = 36; set EOS to 36.
+        let mut e = Engine::new(Box::new(Fake { log }), lay(), vec![1], vec![4], None, Some(36));
+        e.submit(vec![5], 10, false, None).unwrap();
+        e.run_until_idle(100).unwrap();
+        assert_eq!(e.completed[0].1, vec![36]);
+    }
+}

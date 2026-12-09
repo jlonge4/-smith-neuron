@@ -1,22 +1,30 @@
-"""Real-checkpoint logit gate: the engine (any executor) vs the CPU reference
-programs on the same weights.
+"""Real-checkpoint logit gate: the running engine vs the CPU reference programs
+on the same weights.
 
 Checks, on fixed prompts: greedy tokens identical for the first --tokens steps,
 and top-1 agreement >= --min-top1 over all positions. The CPU reference itself
 is gated against HuggingFace in tests/test_qwen3_equivalence.py, so this
 compares the Neuron engine to a trusted oracle without needing HF at gate time.
 
-  python scripts/logit_gate.py --campaign campaigns/qwen3-8b-latency --executor nrtpy --manifest build/manifest.json
+The engine under test is the Rust server (``rust/usmith-serve``), queried over
+its completions API one prompt at a time. The reference runs the campaign's
+programs at TP1 on the full checkpoint, so it is the whole model whatever the
+campaign's TP degree.
+
+  python scripts/logit_gate.py --campaign campaigns/qwen3-8b-latency --url http://127.0.0.1:8000
 """
 import argparse
+import json
 import sys
+import urllib.request
+from dataclasses import replace
 
 import numpy as np
 
 from usmith.campaign import load
-from usmith.models.qwen3 import QWEN3_8B, Qwen3Config, load_hf_checkpoint
+from usmith.models.qwen3 import Qwen3Config, load_hf_checkpoint
 from usmith.runtime.engine import Engine
-from usmith.runtime.executor import CpuExecutor, NrtpyExecutor
+from usmith.runtime.executor import CpuExecutor
 
 PROMPTS = [
     "The capital of France is",
@@ -26,8 +34,11 @@ PROMPTS = [
 ]
 
 
-def generate(executor, camp, prompts_ids, n):
-    eng = Engine(executor, camp.layout, camp.decode_buckets(), camp.prefill_buckets(), max_running=1)
+def reference(camp, mcfg, path, prompts_ids, n):
+    camp.layout = replace(camp.layout, tp=1)
+    weights = load_hf_checkpoint(path, mcfg, camp.layout, rank=0)
+    eng = Engine(CpuExecutor(camp.programs(mcfg), weights), camp.layout, camp.decode_buckets(),
+                 camp.prefill_buckets(), max_running=1)
     outs = []
     for ids in prompts_ids:
         r = eng.submit(ids, n)
@@ -36,28 +47,31 @@ def generate(executor, camp, prompts_ids, n):
     return outs
 
 
+def engine_tokens(url, prompts_ids, n):
+    outs = []
+    for ids in prompts_ids:
+        body = json.dumps({"prompt": ids, "max_tokens": n, "temperature": 0, "return_token_ids": True}).encode()
+        req = urllib.request.Request(f"{url}/v1/completions", data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as resp:
+            outs.append(json.load(resp)["choices"][0]["token_ids"])
+    return outs
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--campaign", required=True)
-    ap.add_argument("--executor", choices=["cpu", "nrtpy"], default="nrtpy")
-    ap.add_argument("--manifest")
+    ap.add_argument("--url", required=True, help="the engine under test (usmith-serve)")
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--min-top1", type=float, default=0.99)
     a = ap.parse_args()
     camp = load(a.campaign)
     path = camp.cfg["model_path"]
-    mcfg = Qwen3Config.from_hf(path) if path else QWEN3_8B
+    mcfg = Qwen3Config.from_hf(path)
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(path)
     ids = [tok.encode(p) for p in PROMPTS]
-    weights = load_hf_checkpoint(path, mcfg, camp.layout)
-    progs = camp.programs(mcfg)
-    ref = generate(CpuExecutor(progs, weights), camp, ids, a.tokens)
-    if a.executor == "cpu":
-        got = ref
-    else:
-        import json
-        got = generate(NrtpyExecutor(progs, json.load(open(a.manifest)), weights), camp, ids, a.tokens)
+    got = engine_tokens(a.url, ids, a.tokens)
+    ref = reference(camp, mcfg, path, ids, a.tokens)
     agree = np.mean([x == y for r, g in zip(ref, got) for x, y in zip(r, g)])
     exact = all(r == g for r, g in zip(ref, got))
     print(f"exact greedy match: {exact}; top-1 agreement {agree:.4f}")

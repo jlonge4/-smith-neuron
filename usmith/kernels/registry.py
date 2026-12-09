@@ -19,10 +19,10 @@ Every kernel is written from source -- nothing here is a closed library call.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
-_REGISTRY: dict[str, "KernelSpec"] = {}
+_REGISTRY: dict[str, KernelSpec] = {}
 
 
 @dataclass
@@ -56,10 +56,6 @@ def get(name: str) -> KernelSpec:
 
 def has(name: str) -> bool:
     return name in _REGISTRY
-
-
-def all_kernels() -> dict[str, KernelSpec]:
-    return dict(_REGISTRY)
 
 
 def set_neuron_impl(name: str, path: str) -> None:

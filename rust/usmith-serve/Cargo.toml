@@ -1,0 +1,25 @@
+[package]
+name = "usmith-serve"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
+
+[features]
+# Link libnrt and build the `nrt` executor. Needs a Neuron host (Linux, libnrt.so).
+neuron = []
+
+[profile.release]
+debug = 1

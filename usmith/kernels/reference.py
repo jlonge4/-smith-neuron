@@ -326,7 +326,7 @@ register("argmax", infer=_argmax_infer, ref=_argmax_ref, cost=_argmax_cost)
 
 # ------------------------------------------------------------------ select rows (last token of a prefill chunk)
 def _take_last_infer(a, x):
-    (n, *rest), dt = x
+    (_, *rest), dt = x
     return [((1, *rest), dt)]
 
 

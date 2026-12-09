@@ -15,10 +15,11 @@ device time (profile) with its wall time. The difference is runtime overhead.
 
 1. **One NEFF per step and bucket** (`usmith lower`): the whole step, sampling included, is one
    submission. Never one NEFF per kernel.
-2. **Async submission:** v0 uses `nrtpy` (synchronous `model(inputs=...)`). Next steps are NRT async
-   mode (`NEURON_RT_ASYNC_EXEC_MAX_INFLIGHT_REQUESTS`, hard limit 63 in flight, completion callbacks)
-   or a native loop over `libnrt` in C/C++ or Rust. Keep a bounded number of steps in flight and never
-   wait on the device for anything the next step doesn't need.
+2. **Async submission:** v0 is the Rust host (`rust/usmith-serve`, executor `nrt`): synchronous
+   `nrt_execute` on every rank, one scoped thread per rank per step. Next steps are persistent
+   per-rank threads, then NRT async (`nrt_async.h`, `NEURON_RT_ASYNC_EXEC_MAX_INFLIGHT_REQUESTS`,
+   hard limit 63 in flight). Keep a bounded number of steps in flight and never wait on the device for
+   anything the next step doesn't need.
 3. **Device-side token feedback:** the sampled token of step n is the input of step n+1 on the device.
    Only tokens to stream cross to the host.
 4. **Program switches:** prefill/decode alternation in one process costs a program switch. Measure it.
@@ -36,7 +37,9 @@ the same and more, for one model and one deployment, not by assuming the baselin
 
 ## Language
 
-The hot loop (submit, poll, feed tokens) is small. Python is fine for
-orchestration, the agent harness and the server front end. If the host fraction
-stays significant after 1-4, port the loop to C++ or Rust over the NRT C API.
-That is itself a direction with a measured before and after.
+Serving runs in Rust (`rust/usmith-serve`): server, continuous batching, KV page allocation and the
+step loop, calling libnrt directly. Python stays at build time (programs, NKI kernels, lowering,
+`usmith export`) and as the oracle: the `pyref` executor drives the NumPy reference kernels through
+`python -m usmith.runtime.stepworker`, and `tests/parity.rs` requires the Rust engine to produce the
+same tokens as `usmith/runtime/engine.py`. Any change to the scheduling policy goes into both engines,
+or the parity test fails.

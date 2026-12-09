@@ -11,8 +11,6 @@ import argparse
 import json
 from pathlib import Path
 
-import numpy as np
-
 
 def frontier(points: list[tuple]) -> list[tuple]:
     """points: (interactivity, throughput). Returns frontier sorted by interactivity."""
@@ -53,12 +51,12 @@ def compare(rows: list[dict], engine: str, baselines: list[str]) -> dict:
     }
     if single_user["baseline_max_interactivity"]:
         single_user["speedup"] = single_user["engine_max_interactivity"] / single_user["baseline_max_interactivity"]
-    covered = [s for s in speedups if s["speedup"]]
+    covered: list[float] = [s["speedup"] for s in speedups if s["speedup"]]
     return {
         "fronts": fronts,
         "vs_best_baseline": speedups,
-        "beats_everywhere": bool(covered) and len(covered) == len(speedups) and all(s["speedup"] > 1 for s in covered),
-        "max_speedup": max((s["speedup"] for s in covered), default=None),
+        "beats_everywhere": bool(covered) and len(covered) == len(speedups) and all(x > 1 for x in covered),
+        "max_speedup": max(covered, default=None),
         "single_user": single_user,
     }
 

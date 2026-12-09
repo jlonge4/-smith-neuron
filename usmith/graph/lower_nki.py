@@ -83,7 +83,7 @@ def lower(prog: Program, kernel_map: dict, func_name: str = "step") -> str:
         "",
         "",
         f"def {func_name}_scheduled():",
-        f"    if not SCHEDULE:",
+        "    if not SCHEDULE:",
         f"        return {func_name}",
         "    return " + func_name + ".with_schedule([",
         '        (f"{c}::first", f"{p}::last", getattr(nisa.dependency, k)) for c, p, k in SCHEDULE',

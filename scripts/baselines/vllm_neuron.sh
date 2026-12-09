@@ -13,7 +13,7 @@ export NEURON_RT_VISIBLE_CORES=${CORES:-0-3}
 export VLLM_NEURON_COMPILATION_TIMEOUT=${VLLM_NEURON_COMPILATION_TIMEOUT:-1800}
 
 vllm serve "$MODEL" --tensor-parallel-size "$TP" --max-num-seqs "$MAX_SEQS" --max-model-len "$CTX" \
-  --dtype bfloat16 --port "$PORT" ${EXTRA_ARGS:-} &
+  --dtype bfloat16 --host 127.0.0.1 --port "$PORT" ${EXTRA_ARGS:-} &
 echo $! > /tmp/vllm_neuron.pid
 until curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null; do sleep 10; done
 echo "vllm-neuron up on :$PORT  ->  usmith bench --url http://127.0.0.1:$PORT --label vllm-neuron --cores 4 ..."

@@ -20,11 +20,17 @@ Phase 0: not started.
 - [ ] Phase 0.1 install the skills
 - [ ] Phase 0.2 measure roofs -> roofs.json, re-entitle
 - [ ] Phase 0.3 baselines: bring up, tune, benchmark, profile, attribute
-- [ ] Phase 0.4 v0 NKI kernels + lowering validated + NrtpyExecutor + gates
+- [ ] Phase 0.4 v0 NKI kernels + lowering validated + Rust `nrt` executor on device + gates
 - [ ] Phase 0.5 v0 benchmark + ranked directions
 
 ## Open directions (ranked by attributed gap)
 (none yet)
+
+## Changes approved by the human
+- 2026-12-09: serving moved to the Rust engine (`rust/usmith-serve`); `NrtpyExecutor` and the Python
+  server were removed. The logit gate's command now targets the running engine
+  (`--url http://127.0.0.1:8000`) instead of `--executor nrtpy`; its criteria are unchanged. Its CPU
+  reference now runs at TP1 on the full checkpoint (it used rank 0's TP shard before).
 
 ## Questions for the human
 (none yet)

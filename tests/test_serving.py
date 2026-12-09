@@ -1,18 +1,19 @@
-"""End-to-end on CPU: runtime (batching, padding, chunked prefill, paging)
-must reproduce HuggingFace greedy generation exactly; the server + benchmark
-client must produce sane metrics."""
-import asyncio
-import socket
-import threading
-
+"""On CPU: the Python runtime (batching, padding, chunked prefill, paging)
+must reproduce HuggingFace greedy generation exactly. The Rust engine must match
+this runtime token for token (rust/usmith-serve/tests/parity.rs)."""
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from usmith.bench import client, pareto
-from usmith.models.qwen3 import Layout, Qwen3Config, build_decode, build_prefill, weights_from_hf_state_dict
+from usmith.models.qwen3 import (
+    Layout,
+    Qwen3Config,
+    build_decode,
+    build_prefill,
+    weights_from_hf_state_dict,
+)
 from usmith.runtime.engine import Engine
 from usmith.runtime.executor import CpuExecutor
 
@@ -58,61 +59,9 @@ def test_concurrent_requests_match_hf_greedy(hf):
 
 
 def test_page_pressure_queues_instead_of_failing(hf):
-    eng, cfg = make_engine(hf, num_pages=9)  # 8 usable pages of 4 tokens
+    eng, _ = make_engine(hf, num_pages=9)  # 8 usable pages of 4 tokens
     prompts = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]] * 3  # each needs >= 4 pages
     reqs = [eng.submit(p, 4) for p in prompts]
     eng.run_until_idle()
     want = hf_greedy(hf, prompts[0], 4)
     assert all(r.done and r.output == want for r in reqs)
-
-
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-def test_server_and_benchmark(hf, tmp_path):
-    from aiohttp import web
-
-    from usmith.runtime.server import ByteTokenizer, make_app
-
-    eng, cfg = make_engine(hf)
-    app = make_app(eng, ByteTokenizer(cfg.vocab))
-    port = free_port()
-    loop = asyncio.new_event_loop()
-    runner = web.AppRunner(app)
-
-    def serve():
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(runner.setup())
-        loop.run_until_complete(web.TCPSite(runner, "127.0.0.1", port).start())
-        loop.run_forever()
-
-    th = threading.Thread(target=serve, daemon=True)
-    th.start()
-    import time
-    time.sleep(0.5)
-    try:
-        url = f"http://127.0.0.1:{port}"
-        rows = []
-        for c in (1, 3):
-            res = asyncio.run(client.run(url, "toy", c, 2.0, isl=6, osl=5, vocab=cfg.vocab))
-            s = client.summarize(res, cores=1, label="usmith", concurrency=c)
-            assert s["requests"] >= c and s["interactivity_p50"] > 0 and s["throughput_per_core"] > 0
-            rows.append(s)
-        rows.append({"label": "base", "interactivity_p90": rows[0]["interactivity_p90"] / 2,
-                     "throughput_per_core": rows[0]["throughput_per_core"] / 2})
-        cmp = pareto.compare(rows, "usmith", ["base"])
-        assert cmp["beats_everywhere"] and cmp["single_user"]["speedup"] == pytest.approx(2.0)
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        th.join(timeout=5)
-
-
-def test_frontier():
-    f = pareto.frontier([(10, 5), (20, 3), (15, 1), (5, 6), (20, 2)])
-    assert f == [(5, 6), (10, 5), (20, 3)]
-    assert pareto.throughput_at(f, 12) == 3

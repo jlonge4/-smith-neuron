@@ -44,7 +44,7 @@ def run(campaign: str | Path, milestone: bool = False, only: list | None = None,
             continue
         t0 = time.time()
         try:
-            p = subprocess.run(g["cmd"], shell=True, cwd=cwd, capture_output=True, text=True,
+            p = subprocess.run(g["cmd"], shell=True, cwd=cwd, capture_output=True, text=True, check=False,
                                timeout=g.get("timeout", 1800))
             ok, tail = p.returncode == 0, (p.stdout + p.stderr)[-4000:]
         except subprocess.TimeoutExpired:

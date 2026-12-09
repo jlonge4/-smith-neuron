@@ -1,4 +1,8 @@
-"""Serving runtime: requests, KV pages, bucketed steps.
+"""Reference serving runtime: requests, KV pages, bucketed steps.
+
+The Rust engine (rust/usmith-serve/src/engine.rs) implements the same policy
+and must match this one token for token (rust/usmith-serve/tests/parity.rs).
+Change both together.
 
 Default policy (a campaign may replace any of it):
 
@@ -16,8 +20,6 @@ teardown) versus device work.
 from __future__ import annotations
 
 import bisect
-import itertools
-import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -43,18 +45,13 @@ class PageAllocator:
 
 @dataclass
 class Request:
-    rid: int
     prompt: list
     max_tokens: int
     ignore_eos: bool = True
-    on_token: object = None  # callable(token_id or None at end)
     pages: list = field(default_factory=list)
     prefilled: int = 0  # prompt tokens with KV written
     output: list = field(default_factory=list)
     done: bool = False
-    t_submit: float = field(default_factory=time.perf_counter)
-    t_first: float | None = None
-    t_last: float | None = None
 
     @property
     def kv_len(self) -> int:  # tokens whose KV is in cache
@@ -84,20 +81,15 @@ class Engine:
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self.records: list[StepRecord] = []
-        self._ids = itertools.count()
-        self._lock = threading.Lock()
-        self._wake = threading.Event()
 
     # ------------------------------------------------------------ API
-    def submit(self, prompt: list, max_tokens: int, ignore_eos: bool = True, on_token=None) -> Request:
+    def submit(self, prompt: list, max_tokens: int, ignore_eos: bool = True) -> Request:
         if not prompt:
             raise ValueError("empty prompt")
         if len(prompt) + max_tokens > self.max_model_len:
             raise ValueError(f"prompt+max_tokens exceeds max_model_len={self.max_model_len}")
-        r = Request(next(self._ids), list(prompt), max_tokens, ignore_eos, on_token)
-        with self._lock:
-            self.waiting.append(r)
-        self._wake.set()
+        r = Request(list(prompt), max_tokens, ignore_eos)
+        self.waiting.append(r)
         return r
 
     def idle(self) -> bool:
@@ -123,12 +115,7 @@ class Engine:
         return bt
 
     def _emit(self, r: Request, tok: int):
-        now = time.perf_counter()
         r.output.append(tok)
-        r.t_first = r.t_first or now
-        r.t_last = now
-        if r.on_token:
-            r.on_token(tok)
         if len(r.output) >= r.max_tokens or (not r.ignore_eos and self.eos_id is not None and tok == self.eos_id):
             self._finish(r)
 
@@ -138,14 +125,11 @@ class Engine:
         r.pages = []
         if r in self.running:
             self.running.remove(r)
-        if r.on_token:
-            r.on_token(None)
 
     # ------------------------------------------------------------ steps
     def step(self) -> StepRecord | None:
         t0 = time.perf_counter()
-        with self._lock:
-            cand = self.waiting[0] if self.waiting else None
+        cand = self.waiting[0] if self.waiting else None
         if cand is not None and len(self.running) < self.max_running:
             rec = self._prefill_step(cand, t0)
             if rec:
@@ -176,8 +160,7 @@ class Engine:
         t2 = time.perf_counter()
         r.prefilled += n
         if r.prefilled == len(r.prompt):
-            with self._lock:
-                self.waiting.popleft()
+            self.waiting.popleft()
             self.running.append(r)
             self._emit(r, int(out["next_tokens"][0]))
         rec = StepRecord("prefill", bucket, n, (t1 - t0 + time.perf_counter() - t2) * 1e6, (t2 - t1) * 1e6)
@@ -223,14 +206,6 @@ class Engine:
                 return
             if self.step() is None and self.idle():
                 return
-
-    def serve_forever(self, stop: threading.Event):
-        while not stop.is_set():
-            if self.idle():
-                self._wake.wait(0.05)
-                self._wake.clear()
-                continue
-            self.step()
 
     def stats(self) -> dict:
         out = {}

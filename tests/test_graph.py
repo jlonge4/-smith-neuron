@@ -72,7 +72,7 @@ def test_independent_nodes_allow_schedule_edge_and_overlap():
     p.call("add", [a, b], name="C", outs=["y"], out_kinds=["output"])
     p.schedule_edge("B", "A", "overlap B with A on another engine")
     verify(p)
-    total, path = p.critical_path({"A": 1.0, "B": 1.0, "C": 0.5})
+    total, _ = p.critical_path({"A": 1.0, "B": 1.0, "C": 0.5})
     assert total == pytest.approx(1.5)  # A and B overlap
     p.runtime_edge("B", "A")
     total, _ = p.critical_path({"A": 1.0, "B": 1.0, "C": 0.5})

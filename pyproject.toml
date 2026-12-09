@@ -24,3 +24,10 @@ include = ["usmith*", "engines*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ty.environment]
+python = "~/.venvs/usmith"
+
+[tool.ty.analysis]
+# optional extras (hf, gates, plot): imported lazily where they are used
+allowed-unresolved-imports = ["transformers", "datasets", "matplotlib", "matplotlib.**"]

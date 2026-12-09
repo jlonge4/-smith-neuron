@@ -215,7 +215,7 @@ class Program:
             best_pred[n.name] = bp
         if not finish:
             return 0.0, []
-        end = max(finish, key=finish.get)
+        end = max(finish, key=lambda k: finish[k])
         path = [end]
         while best_pred[path[-1]] is not None:
             path.append(best_pred[path[-1]])
@@ -236,10 +236,10 @@ class Program:
         return w
 
     # ----------------------------------------------------------- edits
-    def copy(self) -> "Program":
+    def copy(self) -> Program:
         return copy.deepcopy(self)
 
-    def fuse(self, node_names: list, kernel: str, name: str | None = None, **attrs) -> "Program":
+    def fuse(self, node_names: list, kernel: str, name: str | None = None, **attrs) -> Program:
         """Replace consecutive nodes with one call to a fused kernel.
 
         The fused kernel's reads are the group's external inputs (in first-use

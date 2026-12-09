@@ -58,9 +58,11 @@ def main():
     acc = asyncio.run(main_async(a))
     print(f"gsm8k accuracy: {acc:.2f}%")
     if a.save:
-        json.dump({"accuracy": acc, "url": a.url, "limit": a.limit}, open(a.save, "w"))
+        with open(a.save, "w") as f:
+            json.dump({"accuracy": acc, "url": a.url, "limit": a.limit}, f)
     if a.baseline:
-        base = json.load(open(a.baseline))["accuracy"]
+        with open(a.baseline) as f:
+            base = json.load(f)["accuracy"]
         ok = acc >= base - a.max_drop
         print(f"baseline {base:.2f}% -> {'PASS' if ok else 'FAIL'} (max drop {a.max_drop})")
         sys.exit(0 if ok else 1)

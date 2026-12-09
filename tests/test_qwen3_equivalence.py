@@ -9,7 +9,13 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from usmith.models.qwen3 import Layout, Qwen3Config, build_decode, build_prefill, weights_from_hf_state_dict
+from usmith.models.qwen3 import (
+    Layout,
+    Qwen3Config,
+    build_decode,
+    build_prefill,
+    weights_from_hf_state_dict,
+)
 from usmith.runtime.executor import CpuExecutor
 
 
@@ -73,7 +79,7 @@ def test_prefill_and_decode_match_hf(hf_model):
 
 
 def test_single_chunk_prefill_matches_two_chunks(hf_model):
-    cfg, lay, ex = make_engine(hf_model)
+    _, lay, ex = make_engine(hf_model)
     prompt = list(range(3, 14))
     pages = list(range(8))
     pos = np.arange(11, dtype=np.int32)

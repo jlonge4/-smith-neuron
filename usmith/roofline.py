@@ -95,19 +95,6 @@ class OpCost:
         return "\n".join(rows)
 
 
-def scale(op: OpCost, factor: float, name: str | None = None) -> OpCost:
-    """Repeat an op ``factor`` times (e.g. per-layer op x num_layers)."""
-    return OpCost(
-        name or op.name,
-        op.flops * factor,
-        [Transfer(t.name, t.bytes_each, t.count * factor, t.direction, t.per_physical_core, t.mandatory)
-         for t in op.transfers],
-        op.dtype,
-        op.engine,
-        op.note,
-        op.latency_key,
-    )
-
 
 # ---------------------------------------------------------------- op models
 

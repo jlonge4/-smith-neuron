@@ -14,15 +14,7 @@ before writing the query; do not guess them.
 """
 from __future__ import annotations
 
-import os
 from collections import defaultdict
-
-
-def inspect_env(outdir: str) -> dict:
-    env = dict(os.environ)
-    env.update({"NEURON_RT_INSPECT_ENABLE": "1", "NEURON_RT_INSPECT_DEVICE_PROFILE": "1",
-                "NEURON_RT_INSPECT_OUTPUT_DIR": outdir})
-    return env
 
 
 def node_times(rows, name_key="name", start_key="start_ns", end_key="end_ns") -> dict:

@@ -54,7 +54,7 @@ deployments on the same NeuronCores**.
    attribute their gap against the same ideal floor. That tells us where the baselines lose time.
 4. **v0 engine on device:** write NKI kernels for every op in the v0 program (start from NKI Library
    kernels), test each against the reference, validate the `usmith lower` calling convention, compile
-   one NEFF per bucket, and run with `NrtpyExecutor`. Pass every gate.
+   one NEFF per bucket, and run with the Rust engine (`rust/usmith-serve`, executor `nrt`). Pass every gate.
 5. First benchmark of v0, entitlement and gap attribution, and the first ranked list of directions in
    STATUS.
 

@@ -63,7 +63,7 @@ async def one_request(session, url, model, prompt_ids, osl, use_text):
                     chunks += 1
     n_out = (usage or {}).get("completion_tokens") or chunks
     n_in = (usage or {}).get("prompt_tokens") or len(prompt_ids)
-    itl = (t_last - t_first) / (n_out - 1) if (t_first and n_out > 1) else None
+    itl = (t_last - t_first) / (n_out - 1) if (t_first is not None and t_last is not None and n_out > 1) else None
     return {"t_start": t0, "ttft": (t_first - t0) if t_first else None, "itl": itl,
             "n_in": n_in, "n_out": n_out, "t_end": time.perf_counter(), "stream_chunks": chunks}
 

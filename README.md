@@ -29,7 +29,7 @@ First target: **Qwen/Qwen3-8B**, to beat tuned **vllm-neuron** and **sglang-neur
 | (implicit) | **Entitlement** at kernel, step and deployment level (`usmith entitle`): ideal floor vs as-written floor vs measured |
 | AgentX benchmark, Pareto frontier vs InferenceX | `usmith bench` (same metrics: interactivity excluding TTFT, throughput per core) and `usmith pareto` vs tuned baselines |
 
-## What works today (tested on CPU, `python -m pytest -q tests`, 29 tests)
+## What works today (tested on CPU: `python -m pytest -q tests`, and `cargo test` in `rust/usmith-serve`)
 
 * **Entitlement arithmetic** reproduces every worked number in the curriculum (Days 1-6, including the
   LNC=2 per-physical-core loads).
@@ -38,13 +38,17 @@ First target: **Qwen/Qwen3-8B**, to beat tuned **vllm-neuron** and **sglang-neur
   chunked prefill with prefix reuse, and concurrent batched requests with padding.
 * **Graph IR:** derived edges, verifier, `fuse` edits that stay equivalent, a memory planner with a
   proof check, and critical path.
-* **Runtime + server + benchmark:** continuous batching with buckets, an OpenAI-compatible streaming
-  server, a fixed-concurrency client and Pareto comparison. All of it runs end to end on CPU with a toy
-  model (`usmith serve <campaign> --toy`).
+* **Reference runtime + benchmark:** the Python engine (continuous batching with buckets, the oracle the
+  Rust engine must match), a fixed-concurrency client and Pareto comparison.
 * **Loop tooling:** the TACTICS log, gate runner and NKI step-kernel lowering (source generation).
+* **Rust serving engine** (`rust/usmith-serve`): OpenAI-compatible server, continuous batching, KV pages
+  and the step loop. On CPU it drives the reference kernels through the Python step worker and matches
+  the Python engine token for token (`tests/parity.rs`). The `nrt` executor (feature `neuron`) loads one
+  NEFF per bucket per rank with libnrt; it type-checks here and is not yet run on hardware.
 
 **Not yet validated on hardware**, and the first campaign's Phase 0 covers it: the NKI kernels (written
-by the agents), the lowering's calling convention, the `NrtpyExecutor`, and the measured roofs.
+by the agents), the lowering's calling convention, the Rust `nrt` executor (including how the step
+NEFF names its in-place KV outputs), and the measured roofs.
 
 ## Qwen3-8B decode, before any kernel exists
 
@@ -66,8 +70,14 @@ pip install -e ".[test,hf]"
 python -m pytest -q tests                                   # factory tests (CPU)
 usmith programs campaigns/qwen3-8b-latency                  # verify every bucket program
 usmith entitle  campaigns/qwen3-8b-latency --phase decode --bucket 1 --kv-len 2048
-usmith serve    campaigns/qwen3-8b-latency --toy --port 8000 &   # whole stack on CPU, toy model
+
+# Serving engine (Rust). On CPU it runs the reference kernels through the Python step worker.
+(cd rust/usmith-serve && USMITH_PYTHON=$(which python) cargo test -- --include-ignored)   # unit, server, parity
+(cd rust/usmith-serve && cargo run --release -- --repo ../.. --campaign campaigns/qwen3-8b-latency --toy --port 8000) &
 usmith bench --url http://127.0.0.1:8000 --label toy --cores 1 --concurrency 1 2 --isl 64 --osl 16 --vocab 512 --duration 10
+# Neuron host: usmith lower + compile one NEFF per bucket, then
+#   usmith export campaigns/qwen3-8b-latency --model-path /models/Qwen3-8B -o build/
+#   cargo run --release --features neuron -- --executor nrt --manifest build/manifest.json
 ```
 
 On a Trainium host, start a campaign with Claude Code at the repo root:
@@ -83,7 +93,9 @@ usmith/            the factory (shared by every engine)
   graph/           IR, verifier, memory planner, NKI step-kernel lowering
   kernels/         registry + NumPy reference kernels (the correctness oracle)
   models/qwen3.py  v0 step programs + HF weight mapping
-  runtime/         executors (CPU reference, nrtpy), engine (scheduler, pages), server
+  runtime/         CPU reference executor, reference engine (scheduler, pages), stepworker (CPU steps
+                   for Rust), export (manifest + per-rank weights for Rust)
+rust/usmith-serve/ the serving engine: server, scheduler, KV pages, step loop; executors pyref and nrt
   bench/           benchmark client, Pareto comparison
   loop/            TACTICS log, gates
 engines/qwen3_8b/  the made-to-order engine; the agents own it

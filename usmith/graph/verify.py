@@ -32,7 +32,7 @@ def verify(prog: Program, strict_unused: bool = False) -> list[str]:
                 errors.append(f"{n.name}: reads {r} before any node writes it")
         try:
             out_specs = spec.infer(n.attrs, *[(prog.tensors[r].shape, prog.tensors[r].dtype) for r in n.reads])
-        except Exception as e:  # shape/dtype contract violated
+        except (ValueError, TypeError, KeyError, IndexError) as e:  # shape/dtype contract violated
             errors.append(f"{n.name}: {n.kernel}.infer rejected its inputs: {e}")
             out_specs = None
         if out_specs is not None and len(out_specs) != len(n.writes):

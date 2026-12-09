@@ -12,8 +12,10 @@ Examples of edits the IR supports (see tests/test_graph.py):
 """
 from __future__ import annotations
 
-from usmith.kernels import registry
-from usmith.kernels import reference  # noqa: F401  registers the reference kernels
+from usmith.kernels import (
+    reference,  # noqa: F401  registers the reference kernels
+    registry,
+)
 from usmith.models.qwen3 import QWEN3_8B, build_decode, build_prefill
 
 # kernel name -> "module:function" of its NKI implementation (destination-passing,

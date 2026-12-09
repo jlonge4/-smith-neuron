@@ -1,17 +1,16 @@
 """Roofline arithmetic checked against the worked numbers in the Hardware
 Entitlement curriculum (groundedai.tech/blog/hardware-entitlement-roofline-curriculum)."""
-from dataclasses import replace
 
 import pytest
 
-from usmith.hw import TRN2_LNC1, TRN2_LNC2, Hardware, Roof
 from usmith import roofline as rl
+from usmith.hw import TRN2_LNC1, Hardware, Roof
 
 MiB = 1 << 20
 
 
 def toy_hw(P, BW, lnc=1):
-    return Hardware("toy", lnc, {"bf16": Roof(P, "FLOP/s", "spec")}, Roof(BW, "B/s", "spec"), 28 * MiB, 2 * MiB)
+    return Hardware("toy", lnc, {"bf16": Roof(P, "spec")}, Roof(BW, "spec"))
 
 
 def test_day1_check():
@@ -83,7 +82,6 @@ def test_day5_attention_check():
 
 
 def test_day6_lnc2_per_physical_core_loads():
-    hw = replace(TRN2_LNC2, lnc=2)
     op = rl.linear(2048, 1024, 4096, weights_per_physical_core=True)
     assert op.q_bytes(2) == pytest.approx(36 * MiB)
     assert op.intensity(2) == pytest.approx(455, rel=5e-3)

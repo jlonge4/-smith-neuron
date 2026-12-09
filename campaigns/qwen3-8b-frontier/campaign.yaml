@@ -45,7 +45,7 @@ gates:
     cmd: python -m pytest -q engines/qwen3_8b/tests
     timeout: 3600
   - name: logits
-    cmd: python scripts/logit_gate.py --campaign campaigns/qwen3-8b-frontier --executor nrtpy --manifest build/manifest.json
+    cmd: python scripts/logit_gate.py --campaign campaigns/qwen3-8b-frontier --url http://127.0.0.1:8000
     timeout: 3600
   - name: gsm8k
     cmd: python scripts/gsm8k_gate.py --url http://127.0.0.1:8000 --baseline campaigns/qwen3-8b-frontier/baselines/gsm8k.json --max-drop 1.0

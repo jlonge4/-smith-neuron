@@ -35,7 +35,7 @@ class Qwen3Config:
     tie_embeddings: bool = False
 
     @classmethod
-    def from_hf(cls, cfg) -> "Qwen3Config":
+    def from_hf(cls, cfg) -> Qwen3Config:
         if isinstance(cfg, (str, Path)):
             p = Path(cfg)
             cfg = json.loads((p / "config.json" if p.is_dir() else p).read_text())
@@ -121,7 +121,7 @@ def _declare_weights_and_cache(p: Program, cfg: Qwen3Config, lay: Layout):
 
 
 def _layers(p: Program, cfg: Qwen3Config, lay: Layout, h: str, pos: str, slots: str, attn) -> str:
-    hq, hkv, f, _ = _shard(cfg, lay)
+    hq, hkv, _, _ = _shard(cfg, lay)
     eps, d = cfg.rms_eps, cfg.head_dim
     for i in range(cfg.layers):
         L = f"l{i}"
