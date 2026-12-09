@@ -12,7 +12,9 @@ Calling convention every NKI kernel in ``engines/<engine>/kernels`` follows
     def <kernel>(*reads, *writes, tag: str, **attrs) -> None
 
 * ``reads``/``writes`` are HBM tensors in node order (state tensors such as the
-  KV cache are passed as writes and updated in place);
+  KV cache are passed as writes and updated in place; the step returns them so
+  NKI aliases them, and the NEFF names them ``<ident>.must_alias_input``);
+* NEFF tensor names are ``ident(name)`` of the program's tensor names;
 * every ``nisa`` instruction is named ``f"{tag}::<something>"``, and the first
   and last instructions are named ``f"{tag}::first"`` / ``f"{tag}::last"``, so
   (a) node-level edges map onto instruction edges and (b) profile rows group
@@ -36,6 +38,16 @@ _NL_DTYPE = {"bf16": "nl.bfloat16", "fp16": "nl.float16", "fp32": "nl.float32", 
 def ident(name: str) -> str:
     s = re.sub(r"[^0-9a-zA-Z_]", "_", name)
     return s if not s[0].isdigit() else "t_" + s
+
+
+def neff_output_name(i: int) -> str:
+    """NEFF name of the i-th returned tensor that is not an aliased argument.
+
+    NKI ignores ``nl.ndarray(name=...)`` for returned tensors and names them by
+    their index in the return tuple (checked on trn2, NKI 0.8). The step kernel
+    returns its program outputs first, in program order, so index == position.
+    """
+    return f"output_{i}"
 
 
 def lower(prog: Program, kernel_map: dict, func_name: str = "step") -> str:
@@ -74,7 +86,11 @@ def lower(prog: Program, kernel_map: dict, func_name: str = "step") -> str:
         args = [ident(r) for r in n.reads] + [ident(w) for w in n.writes]
         kw = [f"tag={n.name!r}"] + [f"{k}={v!r}" for k, v in sorted(n.attrs.items())]
         L.append(f"    {alias[n.kernel]}({', '.join(args + kw)})")
-    L.append(f"    return {', '.join(ident(t.name) for t in outs)}")
+    # Returning the state tensors a step writes makes NKI alias them (in-place
+    # update): the NEFF gets input "<name>.must_alias_input" and output "<name>".
+    # Fresh outputs come first; the NEFF names them by position (neff_output_name).
+    written_state = [t for t in params if t.kind == "state" and any(t.name in n.writes for n in prog.nodes)]
+    L.append(f"    return {', '.join(ident(t.name) for t in outs + written_state)}")
     L += ["", "", "# (consumer, producer, kind) at node level; mapped to instruction names below.", "SCHEDULE = ["]
     for e in prog.extra_edges:
         L.append(f"    ({e.dst!r}, {e.src!r}, {e.kind!r}),  # {e.why}")

@@ -21,5 +21,9 @@ tower = { version = "0.5.3", features = ["util"] }
 # Link libnrt and build the `nrt` executor. Needs a Neuron host (Linux, libnrt.so).
 neuron = []
 
+[[example]]
+name = "nrt_probe"
+required-features = ["neuron"]
+
 [profile.release]
 debug = 1

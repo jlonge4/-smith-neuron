@@ -49,6 +49,10 @@ def test_export_toy_manifest_matches_programs(tmp_path):
     dec = m["programs"]["decode:1"]
     assert [t["name"] for t in dec["inputs"]] == ["tokens", "positions", "slots", "block_tables", "seq_lens"]
     assert {t["name"] for t in dec["outputs"]} == {"logits", "next_tokens"}
+    # NKI names fresh NEFF outputs by return position (checked on trn2, NKI 0.8).
+    assert [t["neff_name"] for t in dec["outputs"]] == [f"output_{i}" for i in range(len(dec["outputs"]))]
+    names = {r["name"] for r in m["resident"]}
+    assert "l0_wqkv" in names and "l0_k_cache" in names  # NEFF names: ident() of program names
     for r in m["resident"]:
         if r["kind"] == "weight":
             assert (tmp_path / r["files"][0]).stat().st_size == r["bytes"]

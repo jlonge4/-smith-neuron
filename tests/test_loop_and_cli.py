@@ -76,5 +76,7 @@ def test_lower_emits_one_step_kernel():
     compile(src, "step.py", "exec")  # valid Python
     assert src.count("@nki.jit") == 1
     assert "tag='l35.down'" in src and "SCHEDULE = [" in src
+    ret = next(line for line in src.splitlines() if line.startswith("    return ") and "next_tokens" in line)
+    assert "l0_k_cache" in ret and "l35_v_cache" in ret  # written state is returned, so NKI aliases it
     with pytest.raises(KeyError):
         lower(prog, {}, "x")
