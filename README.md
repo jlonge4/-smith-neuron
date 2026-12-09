@@ -44,24 +44,12 @@ First target: **Qwen/Qwen3-8B**, to beat tuned **vllm-neuron** and **sglang-neur
 * **Rust serving engine** (`rust/usmith-serve`): OpenAI-compatible server, continuous batching, KV pages
   and the step loop. On CPU it drives the reference kernels through the Python step worker and matches
   the Python engine token for token (`tests/parity.rs`). The `nrt` executor (feature `neuron`) loads one
-  NEFF per bucket per rank with libnrt; it type-checks here and is not yet run on hardware.
+  NEFF per bucket per rank with libnrt.
 
-**Not yet validated on hardware**, and the first campaign's Phase 0 covers it: the NKI kernels (written
-by the agents), the lowering's calling convention, the Rust `nrt` executor (including how the step
-NEFF names its in-place KV outputs), and the measured roofs.
-
-## Qwen3-8B decode, before any kernel exists
-
-`usmith entitle campaigns/qwen3-8b-latency --phase decode --bucket 1` (TP4, KV 2048 tokens, spec roofs):
-
-| | ideal step floor | collectives inside it | per-request ceiling |
-|---|---|---|---|
-| trn3 (LNC1) | 6.58 ms | 0.27 ms | ~152 tok/s |
-| trn2 (LNC2) | 5.97 ms | 0.58 ms | ~167 tok/s |
-
-At B=1 the step is about 98% weight streaming. The single-user campaign is about putting HBM on that roof
-for the whole step, kernel boundaries included, and about cutting what the 72 standalone all-reduces
-cost.
+**On hardware so far, probes only** (`scripts/probe`, `examples/nrt_probe*`): the `nrt` binding code
+loads a NEFF, binds tensors by NEFF name, updates aliased state in place, and runs a 2-rank all-reduce
+through `nrt_load_collectives`. No model step, serving run, roof or benchmark has been measured on
+device yet; the first campaign's Phase 0 covers that.
 
 ## Quickstart
 
