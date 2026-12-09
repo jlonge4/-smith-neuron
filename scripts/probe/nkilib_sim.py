@@ -7,6 +7,7 @@ Runs on the box (NKI 0.8 + nkilib in site-packages):
   NEURON_PLATFORM_TARGET_OVERRIDE=trn2 NEURON_LOGICAL_NC_CONFIG=2 python scripts/probe/nkilib_sim.py [names...]
 """
 
+import os
 import sys
 
 import ml_dtypes
@@ -140,7 +141,123 @@ def check_attn_decode() -> bool:
     return ok
 
 
-CHECKS = {"mlp": check_mlp, "gather": check_gather, "attn_decode": check_attn_decode}
+def check_prefill() -> bool:
+    """Chunked prefill with a cached prefix: qkv (rmsnorm, qkv, qk-norm, rope, paged KV write)
+    then attention_segmented_cte over prefix + chunk. One KV head per rank."""
+    from nkilib.core.attention.attention_segmented_cte import attention_segmented_cte
+    from nkilib.core.qkv import qkv as Q
+    from nkilib.core.utils.common_types import QKNormConfig
+
+    H, hq, d, blk, S = 256, 2, 128, 32, 128
+    prior = int(os.environ.get("PRIOR", "64"))
+    pt_dtype = np.dtype(os.environ.get("PRIOR_DTYPE", "float32"))
+    nb_seq = (prior + S) // blk
+    nblocks = nb_seq + 1
+    x, gx = rand(1, S, H), (1 + rand(1, H)).astype(BF16)
+    wqkv = rand(H, d * (hq + 2))
+    gq, gk = (1 + rand(1, d)).astype(BF16), (1 + rand(1, d)).astype(BF16)
+    kc, vc = rand(nblocks, blk, d, scale=1.0), rand(nblocks, blk, d, scale=1.0)
+    kc0 = kc.copy()
+    table = (1 + np.arange(nb_seq, dtype=np.int32))[None]           # [1, nb_seq]
+    pos = prior + np.arange(S)
+    slots = (table[0, pos // blk] * blk + pos % blk).astype(np.int32)
+    ang = pos[:, None].astype(np.float32) * 1e6 ** (-np.arange(0, d, 2, dtype=np.float32) / d)
+    cos = np.concatenate([np.cos(ang)] * 2, -1)[None].astype(BF16)  # [1, S, d]
+    sin = np.concatenate([np.sin(ang)] * 2, -1)[None].astype(BF16)
+    q_out = nki.simulate(Q.qkv)(
+        x, wqkv, output_layout=Q.QKVOutputLayout.BNSd,
+        fused_norm_type=Q.NormType.RMS_NORM, gamma_norm_weights=gx, norm_eps=1e-6,
+        fused_rope=True, cos_cache=cos, sin_cache=sin, d_head=d, num_q_heads=hq, num_kv_heads=1,
+        k_cache=kc, v_cache=vc, use_block_kv=True, block_size=blk, slot_mapping=slots,
+        qk_norm_pre_rope=QKNormConfig(q_norm=Q.NormType.RMS_NORM, k_norm=Q.NormType.RMS_NORM, eps=1e-6),
+        qk_norm_pre_rope_q_gamma=gq, qk_norm_pre_rope_k_gamma=gk,
+    )
+    if isinstance(q_out, (tuple, list)):
+        print(f"     qkv returned {len(q_out)} tensors, shapes {[np.shape(t) for t in q_out]}")
+        q_out, kc, vc = q_out[0], q_out[1].reshape(kc.shape), q_out[2].reshape(vc.shape)
+    else:
+        print(f"     qkv returned shape {np.shape(q_out)}; cache mutated: {not np.array_equal(f32(kc), f32(kc0))}")
+    # reference
+    n = rms(x[0], gx)
+    qkv_ = n @ f32(wqkv)
+    q = rope(rms(qkv_[:, : hq * d].reshape(S, hq, d), gq), pos[:, None])  # [S, hq, d]
+    k = rope(rms(qkv_[:, hq * d: (hq + 1) * d], gk), pos)
+    v = qkv_[:, (hq + 1) * d:]
+    ok = report("prefill q", np.reshape(q_out, (hq, S, d)), q.transpose(1, 0, 2), tol=5e-2)
+    ok &= report("prefill K written", f32(kc).reshape(-1, d)[slots], k, tol=5e-2)
+    ok &= report("prefill V written", f32(vc).reshape(-1, d)[slots], v, tol=5e-2)
+    if not ok:
+        return False
+
+    print(f"     qkv output dtypes: q {np.asarray(q_out).dtype}, k_cache {np.asarray(kc).dtype}")
+    kcache = np.asarray(kc).astype(BF16).reshape(nblocks, 1, blk, d)
+    vcache = np.asarray(vc).astype(BF16).reshape(nblocks, 1, blk, d)
+    # The kernel reads up to one segment past the real blocks (nkilib's tests pad the table too).
+    padded = np.zeros((1, nb_seq + S // blk), np.int32)
+    padded[:, :nb_seq] = table
+    out = nki.simulate(attention_segmented_cte)(
+        np.asarray(q_out).astype(BF16).reshape(hq, S, d), kcache, vcache, padded, np.array([[prior]], pt_dtype),
+        blk, S, scale=float(1 / np.sqrt(d)), num_q_heads=hq,  # prior_seg_size = S (nkilib tests use the chunk length)
+    )
+    print(f"     attention_segmented_cte returned shape {np.shape(out)}")
+    kf, vf = f32(kc).reshape(-1, d), f32(vc).reshape(-1, d)
+    all_slots = table[0, np.arange(prior + S) // blk] * blk + np.arange(prior + S) % blk
+    K, V = kf[all_slots], vf[all_slots]
+    want = np.empty((hq, S, d), np.float32)
+    for h in range(hq):
+        sc = q[:, h] @ K.T / np.sqrt(d)                                    # [S, prior+S]
+        sc[np.arange(S)[:, None] + prior < np.arange(prior + S)[None]] = -np.inf
+        p = np.exp(sc - sc.max(-1, keepdims=True))
+        want[h] = (p / p.sum(-1, keepdims=True)) @ V
+    got = f32(out).reshape(hq, S, d)  # tp_out=False: [B*hq, S, d]
+    print(f"     nan: kernel {int(np.isnan(got).sum())}, reference {int(np.isnan(want).sum())}; "
+          f"kernel nan rows (h, s): {sorted({(int(h), int(t)) for h, t, _ in np.argwhere(np.isnan(got))})[:6]}")
+    import torch
+    from nkilib.core.attention.attention_segmented_cte_torch import (
+        attention_segmented_cte_torch_ref,
+    )
+    tref = attention_segmented_cte_torch_ref(
+        torch.tensor(f32(q_out).reshape(hq, S, d)), torch.tensor(f32(kcache)), torch.tensor(f32(vcache)),
+        torch.tensor(padded), torch.tensor(np.array([[prior]], np.int32)), blk, S, scale=float(1 / np.sqrt(d)), num_q_heads=hq,
+    ).numpy()
+    report("     kernel vs nkilib torch ref (same inputs)", got, tref, tol=5e-2)
+    report("     numpy ref vs nkilib torch ref", want, tref, tol=5e-2)
+    for h in range(hq):
+        e = np.abs(got[h] - want[h]).max() / np.abs(want[h]).max()
+        print(f"     head {h}: max rel err {e:.2e}")
+    return ok & report("prefill attention", got, want, tol=5e-2)
+
+
+def check_segcte() -> bool:
+    """attention_segmented_cte vs nkilib's own torch reference, varying one setting at a time
+    (FIRST_BLOCK: 0 like nkilib's tests or 1 like usmith's scratch page 0; SCALE)."""
+    import torch
+    from nkilib.core.attention.attention_segmented_cte import attention_segmented_cte
+    from nkilib.core.attention.attention_segmented_cte_torch import (
+        attention_segmented_cte_torch_ref,
+    )
+
+    hq, d, S = 2, 128, 128
+    blk = int(os.environ.get("BLK", "32"))
+    prior = int(os.environ.get("PRIOR", "0"))
+    first = int(os.environ.get("FIRST_BLOCK", "0"))
+    scale = float(os.environ.get("SCALE", "1.0"))
+    nreal = (prior + S) // blk
+    q = rand(hq, S, d, scale=1.0)
+    kc, vc = rand(first + nreal, 1, blk, d, scale=1.0), rand(first + nreal, 1, blk, d, scale=1.0)
+    pad = int(os.environ.get("PAD", "0"))  # extra zero entries after the real blocks
+    table = np.zeros((1, nreal + pad), np.int32)
+    table[0, :nreal] = first + np.arange(nreal, dtype=np.int32)
+    pt = np.array([[prior]], np.int32)
+    out = nki.simulate(attention_segmented_cte)(q, kc, vc, table, pt, blk, S, scale=scale, num_q_heads=hq)
+    want = attention_segmented_cte_torch_ref(
+        torch.tensor(f32(q)), torch.tensor(f32(kc)), torch.tensor(f32(vc)), torch.tensor(table),
+        torch.tensor(pt), blk, S, scale=scale, num_q_heads=hq,
+    ).numpy()
+    return report(f"segcte prior={prior} blk={blk} first_block={first} scale={scale} pad={pad}", out, want, tol=5e-2)
+
+
+CHECKS = {"segcte": check_segcte, "mlp": check_mlp, "gather": check_gather, "attn_decode": check_attn_decode, "prefill": check_prefill}
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(CHECKS)
