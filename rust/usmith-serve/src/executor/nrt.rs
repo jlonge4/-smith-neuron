@@ -16,7 +16,8 @@
 //! * Weights and state are allocated once per rank and stay resident, shared by
 //!   every bucket's NEFF.
 //! * TP: rank r runs on NeuronCore `start_core + r`, loaded with
-//!   `nrt_load_collectives` (device id r of tp) when tp > 1. Every rank executes
+//!   `nrt_load_collectives` (device id r of tp) when tp > 1. libnrt then needs
+//!   `NEURON_RT_ROOT_COMM_ID` (single node: `127.0.0.1:62182`, loopback only). Every rank executes
 //!   each step concurrently; rank 0's `next_tokens` is the result.
 //!
 //! v0 runtime choices that are optimization directions, not settled design:
@@ -374,6 +375,13 @@ impl NrtExecutor {
     pub fn load(manifest_path: &Path, start_core: i32) -> Result<(Self, ModelInfo, Option<String>)> {
         let root = manifest_path.parent().unwrap_or(Path::new("."));
         let m: Manifest = serde_json::from_str(&std::fs::read_to_string(manifest_path)?).context("parsing manifest")?;
+        if m.tp > 1 && std::env::var_os("NEURON_RT_ROOT_COMM_ID").is_none() {
+            // libnrt refuses collective NEFFs without a bootstrap address; single node uses loopback.
+            bail!(
+                "tp={} needs NEURON_RT_ROOT_COMM_ID (single node: 127.0.0.1:62182)",
+                m.tp
+            );
+        }
         init()?;
 
         let mut resident = Vec::with_capacity(m.tp);

@@ -27,3 +27,7 @@ required-features = ["neuron"]
 
 [profile.release]
 debug = 1
+
+[[example]]
+name = "nrt_probe_tp"
+required-features = ["neuron"]
