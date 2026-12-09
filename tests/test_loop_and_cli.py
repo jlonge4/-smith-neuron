@@ -1,0 +1,81 @@
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+
+from usmith import cli
+from usmith.campaign import load
+from usmith.entitle import entitle, gap
+from usmith.graph.lower_nki import lower
+from usmith.loop import gates, tactics
+
+ROOT = Path(__file__).resolve().parents[1]
+CAMP = ROOT / "campaigns" / "qwen3-8b-latency"
+
+
+def test_campaigns_load_and_programs_verify(capsys):
+    for c in ("qwen3-8b-latency", "qwen3-8b-frontier"):
+        camp = load(ROOT / "campaigns" / c)
+        assert camp.layout.tp == 4
+        progs = camp.programs()
+        assert ("decode", 1) in progs
+    cli.main(["programs", str(CAMP)])
+    out = capsys.readouterr().out
+    assert "qwen3.decode.B1" in out and "arena" in out
+
+
+def test_entitle_cli_and_gap(capsys, tmp_path):
+    cli.main(["entitle", str(CAMP), "--phase", "decode", "--bucket", "1", "--kv-len", "2048",
+              "--measured-us", "9000", "--json", str(tmp_path / "e.json")])
+    out = capsys.readouterr().out
+    assert "floor_ideal" in out and "execution_headroom_us" in out
+    d = json.loads((tmp_path / "e.json").read_text())
+    assert 6000 < d["floor_ideal_us"] < 7000  # trn3 spec roofs, TP4, B=1
+
+
+def test_gap_warns_when_measured_beats_floor():
+    camp = load(CAMP)
+    e = entitle(camp.programs()[("decode", 1)], camp.hw, {"kv_len": 2048})
+    assert "warning" in gap(e, e.floor_ideal * 0.5)
+    g = gap(e, e.floor_ideal * 1.5, {n.node: n.t_best * 1.5 for n in e.nodes})
+    assert g["nodes_by_gap"][0]["gap_us"] >= g["nodes_by_gap"][-1]["gap_us"]
+
+
+def test_tactics_log(tmp_path):
+    with pytest.raises(ValueError):
+        tactics.add(tmp_path, direction="x", category="kernel", outcome="kept")  # kept needs numbers
+    tactics.add(tmp_path, direction="fuse add+rmsnorm", category="between", outcome="kept",
+                metric="decode step us", before=7000, after=6900, entitlement="pred -15us, got -100us",
+                lesson="boundary cost dominated, not bytes")
+    tactics.add(tmp_path, direction="fp32 rope tables", category="kernel", outcome="dropped", lesson="no gain")
+    md = (tmp_path / "TACTICS.md").read_text()
+    assert "T001 [between] fuse add+rmsnorm -- **kept**" in md and "-1.4%" in md
+    assert [e["id"] for e in tactics.search(tmp_path, "rmsnorm")] == [1]
+    assert [e["id"] for e in tactics.search(tmp_path, outcome="dropped")] == [2]
+
+
+def test_gates_runner(tmp_path):
+    (tmp_path / "campaign.yaml").write_text(yaml.safe_dump({"gates": [
+        {"name": "ok", "cmd": "true"}, {"name": "slow", "cmd": "false", "milestone": True}]}))
+    out = gates.run(tmp_path)
+    assert out["passed"] and [r["name"] for r in out["results"]] == ["ok"]
+    out = gates.run(tmp_path, milestone=True)
+    assert not out["passed"]
+    out = gates.run(tmp_path, review_passed=False, review_notes="schedule edge with data flow")
+    assert not out["passed"]
+    assert len(list((tmp_path / "gates").glob("*.json"))) >= 1
+
+
+def test_lower_emits_one_step_kernel():
+    camp = load(CAMP)
+    prog = camp.programs()[("decode", 1)]
+    prog.schedule_edge("l1.ln1", "l0.res2", "example")  # not legal (data flows) but lowering is syntactic
+    kmap = {k: f"engines.qwen3_8b.kernels.{k}:{k}" for k in {n.kernel for n in prog.nodes}}
+    src = lower(prog, kmap, "step_decode_1")
+    compile(src, "step.py", "exec")  # valid Python
+    assert src.count("@nki.jit") == 1
+    assert "tag='l35.down'" in src and "SCHEDULE = [" in src
+    with pytest.raises(KeyError):
+        lower(prog, {}, "x")

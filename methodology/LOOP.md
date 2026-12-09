@@ -1,0 +1,76 @@
+# LOOP: one iteration of the agentic loop
+
+The coordinator follows these steps every iteration. A campaign spans days and
+many context compactions: after each compaction, reread `GOAL.md`, `STATUS.md`
+and this file, then continue from STATUS.
+
+## 0. Orient
+* Reread `GOAL.md` (the fixed definition of success), `STATUS.md` (plan, current best, open directions)
+  and the last 20 entries of `TACTICS.md`.
+* `usmith tactic search <campaign> <keyword>` before proposing anything similar to past work.
+
+## 1. Measure where the time goes (profile selectively, at the level you look for a gain)
+* **Request path:** queueing, scheduling, prefill, decode steps, host vs exec per step
+  (`/stats` on the server, `engine.stats()`). Use this to find runtime overhead outside the step NEFF.
+* **Step:** per-node device times from the profile. Instructions are named `<node>::...`, so group by
+  prefix (`usmith.profile.neuron.node_times`). Skills: `neuron-nki-profiling`,
+  `neuron-nki-profile-querying`, `neuron-explorer-profile-schema`; for the baselines,
+  `neuron-framework-profiling-vllm-neuron` and `neuron-framework-profile-analysis-vllm-neuron`.
+* **Kernel:** the engine timeline inside one kernel (TE / VE / ACT / GpSimd / DMA rows).
+
+## 2. Entitle and attribute (methodology/ENTITLEMENT.md)
+* `usmith entitle <campaign> --phase decode --bucket B --kv-len L --node-times nodes_us.json`
+* Split the gap into structure (as_written - ideal) and execution (measured - as_written).
+* For the top nodes by gap, attribute with the six-cause checklist. **The parts must sum to the gap.**
+
+## 3. Propose
+* Propose one to three directions. Each must state:
+  * the class: kernel, between, deployment or serving;
+  * the mechanism (which cause it removes);
+  * a **predicted** new step time computed from W/Q and the attribution;
+  * how it will be measured, and which gates it risks.
+* Prefer directions that remove the largest attributed gap. Prefer reuse of past wins (TACTICS).
+
+## 4. Try directions in parallel
+* One subagent per direction, each in its own git worktree and on its own NeuronCores
+  (`NEURON_RT_VISIBLE_CORES`). Subagents never share cores with a benchmark run.
+* A subagent's job:
+  1. Implement: edit `engines/<engine>/engine.py` (program edits) and/or `engines/<engine>/kernels/`
+     (NKI). Kernel authoring uses `neuron-nki-writing`, compile errors use `neuron-nki-debugging`, and
+     API questions use `neuron-nki-docs`.
+  2. Run the kernel tests against the reference (`usmith.kernels.reference` is the oracle).
+  3. Entitle the kernel (Level 1) and profile it. Explain measured vs predicted.
+  4. Integrate, regenerate the step NEFFs (`usmith lower` -> compile), and measure the step (median of
+     >= 5 runs after warmup, with spread). Measure on the whole serving step, or with a full benchmark
+     run when the change touches scheduling or deployment.
+  5. Report: the diff, the numbers, the prediction vs actual, and the explanation of any miss through Q.
+
+## 5. Gate (a faster change can still be wrong)
+* `usmith gates <campaign>` runs the unit tests, kernel tests vs reference, and the real-checkpoint smoke
+  and logit check.
+* **Fresh-subagent review:** a new subagent that did not write the change reviews the diff, the numbers
+  and the entitlement claims. It checks numerics, races (missing runtime edges, schedule edges with data
+  flow, KV aliasing), measurement validity (warmup, same cores, same buckets) and whether the
+  explanation sums to the gap. Record the result with `--review-passed yes|no --review-notes ...`.
+* At milestones: `usmith gates <campaign> --milestone` runs the full benchmark and the GSM8K accuracy
+  gate against the baseline's score.
+
+## 6. Decide and log
+* **Keep** only if the goal metric improves beyond noise (non-overlapping spread over >= 5 runs) AND all
+  gates pass. Otherwise drop or revert.
+* Log every direction, kept or not:
+  `usmith tactic add <campaign> --direction ... --category ... --outcome ... --metric ... --before ... --after ... --entitlement "pred X us, got Y us, miss because ..." --lesson ...`
+* Commit kept changes with the tactic id in the message.
+
+## 7. Update STATUS.md
+* Plan, current best numbers (with commit), the frontier if relevant, the open directions ranked by
+  attributed gap, and blockers for the human.
+
+## Rules
+* Never redefine success. `GOAL.md` changes only with the human's approval. Record proposed changes
+  under "Questions for the human" in STATUS.
+* A measured point that beats its entitlement means a roof or a Q table is wrong. Stop and fix it.
+* Don't compare whole-model latency with one op's roof. Entitle and measure the same thing.
+* Make one change per measurement. Use the same cores, buckets, SDK and benchmark config as the
+  baseline row you compare against.
+* The baselines must be tuned honestly (see GOAL.md). A win over a mis-configured baseline is not a win.

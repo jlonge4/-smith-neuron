@@ -1,0 +1,169 @@
+"""Engine-level hardware entitlement for a step program.
+
+Applies the curriculum's Day-7 procedure to a whole serving step:
+
+1. Entitle every node:  t_best(node) = max(W/P, Q/BW)  (its own Q table).
+2. ``floor_as_written`` = sum of node floors -- the best this program
+   *structure* can do if every kernel hit its roof but nothing overlapped
+   across node boundaries (the serialized component policy also used by
+   neuron-agentic-development's hardware-entitlement skill).
+3. ``floor_ideal``      = max(sum W / P, mandatory Q / BW) + collectives --
+   every intermediate on chip, every engine overlapped. Only weights, KV and
+   embedding rows cross HBM. This is the ceiling a specialized engine chases.
+4. Given measured node times (from the profile timeline) or a measured step
+   time, split the gap:
+
+       measured - floor_ideal = (floor_as_written - floor_ideal)   # structure: fix Q (fuse, keep resident)
+                              + (measured - floor_as_written)      # execution: fix overlap/utilization
+
+   "Low entitlement means fix Q; high entitlement with a large measured gap
+   means fix execution."  The per-node table ranks where the time goes.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from .graph.ir import Program
+from .hw import Hardware
+from .kernels import registry
+from .roofline import OpCost
+
+
+@dataclass
+class NodeFloor:
+    node: str
+    kernel: str
+    cost: OpCost
+    t_best: float
+    t_compute: float
+    t_memory: float
+    bound: str
+
+
+@dataclass
+class Entitlement:
+    program: str
+    hw: str
+    context: dict
+    nodes: list = field(default_factory=list)
+    floor_as_written: float = 0.0
+    floor_critical_path: float = 0.0
+    floor_ideal: float = 0.0
+    w_total: float = 0.0
+    q_mandatory: float = 0.0
+    t_collectives: float = 0.0
+    roof_sources: dict = field(default_factory=dict)
+
+    def by_kernel(self) -> dict:
+        out: dict[str, float] = {}
+        for n in self.nodes:
+            out[n.kernel] = out.get(n.kernel, 0.0) + n.t_best
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+    def to_dict(self) -> dict:
+        return {
+            "program": self.program,
+            "hw": self.hw,
+            "context": self.context,
+            "roofs": self.roof_sources,
+            "floor_ideal_us": self.floor_ideal * 1e6,
+            "floor_as_written_us": self.floor_as_written * 1e6,
+            "floor_critical_path_us": self.floor_critical_path * 1e6,
+            "W_total_flops": self.w_total,
+            "Q_mandatory_bytes": self.q_mandatory,
+            "t_collectives_us": self.t_collectives * 1e6,
+            "by_kernel_us": {k: v * 1e6 for k, v in self.by_kernel().items()},
+            "nodes": [
+                {"node": n.node, "kernel": n.kernel, "t_best_us": n.t_best * 1e6, "bound": n.bound,
+                 "W": n.cost.flops, "Q": n.cost.q_bytes()}
+                for n in self.nodes
+            ],
+        }
+
+    def report(self, top: int = 12) -> str:
+        lines = [
+            f"Entitlement of {self.program} on {self.hw}  context={self.context}",
+            f"  roofs: {self.roof_sources}",
+            f"  floor_ideal       {self.floor_ideal*1e6:10.1f} us   (W={self.w_total/1e9:.3f} GFLOP, "
+            f"mandatory Q={self.q_mandatory/1e9:.3f} GB, collectives {self.t_collectives*1e6:.1f} us)",
+            f"  floor_as_written  {self.floor_as_written*1e6:10.1f} us   (sum of node floors, no cross-node overlap)",
+            f"  structure headroom {(self.floor_as_written-self.floor_ideal)*1e6:9.1f} us   (fix Q: fuse / keep resident)",
+            "  by kernel (sum of node floors):",
+        ]
+        for k, v in list(self.by_kernel().items())[:top]:
+            lines.append(f"    {k:16s} {v*1e6:10.1f} us  {100*v/max(self.floor_as_written,1e-12):5.1f}%")
+        return "\n".join(lines)
+
+
+def node_cost(prog: Program, node, ctx: dict) -> OpCost:
+    spec = registry.get(node.kernel)
+    if spec.cost is None:
+        return OpCost(node.name, 0.0, [])
+    ins = [(prog.tensors[r].shape, prog.tensors[r].dtype) for r in node.reads]
+    outs = [(prog.tensors[w].shape, prog.tensors[w].dtype) for w in node.writes]
+    attrs = {**node.attrs, **ctx}
+    return spec.cost(attrs, ins, outs)
+
+
+def entitle(prog: Program, hw: Hardware, ctx: dict | None = None) -> Entitlement:
+    """``ctx`` carries runtime facts the shapes don't: ``kv_len`` (decode: KV
+    tokens per request), ``prefix`` (prefill: cached tokens before the chunk)."""
+    ctx = dict(ctx or {})
+    ent = Entitlement(prog.name, hw.name, ctx)
+    ent.roof_sources = {
+        **{f"P[{k}]": f"{v.value/1e12:.2f}T {v.source}" for k, v in hw.te_peak.items()},
+        "BW": f"{hw.hbm_bw.value/1e9:.0f}G {hw.hbm_bw.source}",
+    }
+    times = {}
+    q_mand = 0.0
+    for n in prog.nodes:
+        c = node_cost(prog, n, ctx)
+        tc, tm = c.t_compute(hw) if c.engine == "te" else 0.0, c.t_memory(hw)
+        tb = max(tc, tm)
+        ent.nodes.append(NodeFloor(n.name, n.kernel, c, tb, tc, tm, "compute" if tc >= tm else "memory"))
+        times[n.name] = tb
+        if c.engine == "cc":
+            ent.t_collectives += tb
+        else:
+            if c.engine == "te":
+                ent.w_total += c.flops
+            q_mand += sum(t.total(hw.lnc) for t in c.transfers if t.mandatory)
+    ent.q_mandatory = q_mand
+    ent.floor_as_written = sum(times.values())
+    ent.floor_critical_path, _ = prog.critical_path(times)
+    dtype = prog.tensors[next(t for t in prog.tensors if prog.tensors[t].kind == "weight")].dtype
+    ent.floor_ideal = max(ent.w_total / hw.peak(dtype), q_mand / hw.hbm_bw.value) + ent.t_collectives
+    return ent
+
+
+def gap(ent: Entitlement, measured_step: float, node_times: dict | None = None) -> dict:
+    """Split measured - ideal into structure and execution, rank nodes by gap."""
+    out = {
+        "measured_us": measured_step * 1e6,
+        "floor_ideal_us": ent.floor_ideal * 1e6,
+        "floor_as_written_us": ent.floor_as_written * 1e6,
+        "fraction_of_ideal": ent.floor_ideal / measured_step if measured_step else None,
+        "structure_headroom_us": (ent.floor_as_written - ent.floor_ideal) * 1e6,
+        "execution_headroom_us": (measured_step - ent.floor_as_written) * 1e6,
+    }
+    if measured_step < ent.floor_ideal * 0.98:
+        out["warning"] = "measured beats the ideal floor: a roof or a Q table is wrong (curriculum Day 4)"
+    if node_times:
+        rows = []
+        for n in ent.nodes:
+            t = node_times.get(n.node)
+            if t is None:
+                continue
+            rows.append({"node": n.node, "kernel": n.kernel, "measured_us": t * 1e6, "floor_us": n.t_best * 1e6,
+                         "gap_us": (t - n.t_best) * 1e6, "bound": n.bound,
+                         "over_2x": t > 2 * n.t_best if n.t_best else True})
+        rows.sort(key=lambda r: -r["gap_us"])
+        out["nodes_by_gap"] = rows
+        out["unattributed_us"] = (measured_step - sum(node_times.values())) * 1e6
+    return out
+
+
+def dump(ent: Entitlement, path) -> None:
+    with open(path, "w") as f:
+        json.dump(ent.to_dict(), f, indent=2)
