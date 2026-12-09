@@ -31,3 +31,7 @@ debug = 1
 [[example]]
 name = "nrt_probe_tp"
 required-features = ["neuron"]
+
+[[example]]
+name = "nrt_run"
+required-features = ["neuron"]
