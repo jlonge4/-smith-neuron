@@ -30,4 +30,4 @@ python = "~/.venvs/usmith"
 
 [tool.ty.analysis]
 # optional extras (hf, gates, plot): imported lazily where they are used
-allowed-unresolved-imports = ["nkilib", "nkilib.**", "torch", "transformers", "datasets", "matplotlib", "matplotlib.**"]
+allowed-unresolved-imports = ["nkilib", "nkilib.**", "torch", "tokenizers", "safetensors", "safetensors.**", "transformers", "datasets", "matplotlib", "matplotlib.**"]
