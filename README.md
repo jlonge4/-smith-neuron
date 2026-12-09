@@ -46,10 +46,13 @@ First target: **Qwen/Qwen3-8B**, to beat tuned **vllm-neuron** and **sglang-neur
   the Python engine token for token (`tests/parity.rs`). The `nrt` executor (feature `neuron`) loads one
   NEFF per bucket per rank with libnrt.
 
-**On hardware so far, probes only** (`scripts/probe`, `examples/nrt_probe*`): the `nrt` binding code
-loads a NEFF, binds tensors by NEFF name, updates aliased state in place, and runs a 2-rank all-reduce
-through `nrt_load_collectives`. No model step, serving run, roof or benchmark has been measured on
-device yet; the first campaign's Phase 0 covers that.
+**On hardware so far** (trn2.3xlarge, `scripts/probe`, `examples/`): the `nrt` binding code loads
+NEFFs, binds tensors by NEFF name, updates aliased state in place and runs a 2-rank all-reduce through
+`nrt_load_collectives`. Qwen3-8B decode (TP1, B=1, one NeuronCore, nkilib kernels, 36 layers as
+attention + MLP NEFFs, embedding and lm_head on the host) produces logits that match a NumPy reference
+(top-5 identical) at 44.6 ms per token, against a 21.4 ms floor from a measured 648 GB/s HBM copy roof.
+Not yet on device: the campaign's TP4 layout, the step-graph lowering, `usmith-serve` end to end, and
+any benchmark against the baselines. Details: `campaigns/qwen3-8b-latency/STATUS.md`.
 
 ## Quickstart
 
