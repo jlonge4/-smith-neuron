@@ -97,7 +97,9 @@ def split_qkv(i, qkv_out, kv_rows, k_cache, v_cache):
     for t in range(C // 128):
         r0, r1 = t * 128, (t + 1) * 128
         for hq in range(HQ):
-            nisa.dma_copy(dst=qh[hq, r0:r1, 0:D], src=src[r0:r1, hq * D : (hq + 1) * D])
+            # attention_cte's bounded (range_select) path needs scale 1.0, so Q carries 1/sqrt(D)
+            qt = nl.load(src[r0:r1, hq * D : (hq + 1) * D])
+            nl.store(qh[hq, r0:r1, 0:D], value=nl.multiply(qt, float(D**-0.5)))
         for g in range(HKV):
             rows = nl.ndarray((128, 1), dtype=kv_rows.dtype, buffer=nl.sbuf)
             nisa.dma_copy(
@@ -182,7 +184,7 @@ def _layer(
             q=q,
             k=k,
             v=v,
-            scale=float(D**-0.5),
+            scale=1.0,
             causal_mask=True,
             tp_q=True,
             tp_k=True,
