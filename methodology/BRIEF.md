@@ -33,6 +33,12 @@ READ: CLAUDE.md, methodology/LOOP.md, methodology/DEVICE.md (facts and rules), t
    multi-rank kernels), compare each with the same NumPy intermediate, and fix the first stage over
    tolerance. To print inside a library kernel, vendor a copy. An exception is a failure. Never time a kernel in another mode (decode for prefill)
    and add it to a total.
+   **Simulation passes but device output is wrong: read before you build.** First read what the engine
+   actually loads and runs: the manifest (per-call NEFF, ranks, binds), the step inputs the executor
+   derives, and the code path that shards weights for the sim and for the export. Diff these against the
+   sim. Write a new device harness only when reading cannot explain the difference. (2026-12-10: a
+   manifest entry with `ranks=1` for a TP4 NEFF caused garbage tokens. One read found it. A new Rust
+   harness was about to be written to look for it.)
 3. **Compile and measure** on device: the same measurement as step 1.
 4. **Attribute** a 1-layer profile before and after with `usmith attribute`. Explain the result
    against the prediction. If you missed it, say why in terms of Q, overlap or bandwidth.
