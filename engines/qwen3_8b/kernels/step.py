@@ -1,0 +1,138 @@
+"""The Qwen3-8B device step kernels (see engines/qwen3_8b/device.py). Neuron host only: imports nki."""
+
+import nki
+import nki.isa as nisa
+import nki.language as nl
+from nkilib.core.max.cascaded_max import cascaded_max
+from nkilib.core.mlp import mlp as M
+from nkilib.core.qkv import qkv as Q
+from nkilib.core.utils.allocator import SbufManager
+from nkilib.experimental.misc.gather import gather
+from nkilib.experimental.transformer import attention_block_tkg as A
+from nkilib.models.gpt_oss.c128_giga_kernel.core.utils.dma_names import (
+    set_dma_name_scope,
+)
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.trace_caches import (
+    reset_trace_state,
+)
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer import (
+    attention_block_tkg as GA,
+)
+
+from engines.qwen3_8b.device import (
+    EPS,
+    HKV,
+    NUM_PAGES,
+    PAGE,
+    SBUF_KIB,
+    B,
+    D,
+    H,
+    V,
+)
+
+
+@nki.jit
+def prep(tokens, positions, embed, cos_table, sin_table):
+    return gather(embed, 0, tokens), gather(cos_table, 0, positions), gather(sin_table, 0, positions)
+
+
+@nki.jit
+def attn(x, pos_ids, cos, sin, block_tables, mask, ln1, wqkv, q_norm, k_norm, wo, k_cache, v_cache):
+    none = A.QuantizationType.NONE
+    a, k_new, v_new = A.attention_block_tkg(
+        x.reshape((B, 1, H)), None, True, EPS, ln1,
+        wqkv, None, none, None, None,
+        True, EPS, q_norm, k_norm,
+        cos.reshape((D // 2, B, 1)), sin.reshape((D // 2, B, 1)), True,
+        False, EPS, None, None,
+        False, block_tables, k_cache, v_cache, mask, None,
+        False, None,
+        wo, None, none, None, None, False,
+        False,
+        pos_ids=pos_ids,
+    )
+    return a, k_new, v_new
+
+
+def kv_write(new, rows, cache, transposed):
+    """cache[rows[g], :] = new head g (B=1). K arrives [D, B, HKV, 1], V [B, HKV, 1, D]."""
+    t = nl.ndarray((HKV, D), dtype=cache.dtype, buffer=nl.sbuf)
+    pattern = [[1, HKV], [HKV, D]] if transposed else [[D, HKV], [1, D]]
+    nisa.dma_copy(dst=t, src=new.ap(pattern=pattern, offset=0))
+    flat = cache.reshape((NUM_PAGES * HKV * PAGE, D))
+    nisa.dma_copy(dst=flat.ap(pattern=[[D, HKV], [1, D]], offset=0, vector_offset=rows, indirect_dim=0), src=t)
+
+
+@nki.jit
+def mlp(a, x, ln2, w_gate, w_up, w_down, k_new, v_new, kv_rows, k_cache, v_cache):
+    mo, h2 = M.mlp(
+        a, w_gate, w_up, w_down, ln2,
+        fused_add_tensor=x.reshape((B, 1, H)), store_fused_add_result=True,
+        normalization_type=M.NormType.RMS_NORM, eps=EPS,
+    )
+    h = nl.ndarray((B, H), dtype=x.dtype, buffer=nl.shared_hbm)
+    nl.store(h, value=nl.add(nl.load(mo.reshape((B, H))), nl.load(h2.reshape((B, H)))))
+    rows = nl.ndarray((HKV, 1), dtype=kv_rows.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=rows, src=kv_rows.ap(pattern=[[1, HKV], [1, 1]], offset=0))
+    kv_write(k_new, rows, k_cache, transposed=True)
+    kv_write(v_new, rows, v_cache, transposed=False)
+    return h, k_cache, v_cache
+
+
+@nki.jit
+def head(x, norm, lm_head):
+    logits = Q.qkv(x.reshape((B, 1, H)), lm_head, fused_norm_type=Q.NormType.RMS_NORM,
+                   gamma_norm_weights=norm, norm_eps=EPS)
+    _vals, idx = cascaded_max(logits.reshape((B, V)))
+    return idx
+
+
+def decoder_layer(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
+                  ln1, wqkv, q_norm, k_norm, wo, ln2, w_gate, w_up, w_down, k_cache, v_cache):
+    """Layer i of the all-layers kernel (inlined; see device.layers_source). Weights are slices of the
+    stacked [L, ...] tensors; k_cache/v_cache are this layer's own tensors (indirect DMA into a slice
+    of a stacked cache goes out of bounds on device). The new K/V token is written in-kernel.
+
+    A DMA name scope and SBUF name prefixes keep the inlined sub-kernels' op names unique (the pattern
+    of nkilib's gpt_oss giga kernel, whose attention_block_tkg fork names its DMAs). Attention and MLP
+    each get an explicit-address SBUF manager over the same SBUF_KIB, used one after the other; the
+    rest of SBUF is left to the compiler.
+    """
+    none = GA.QuantizationType.NONE
+    # The fork memoizes block-table index tiles across layers (_ABT_CACHE and friends). Those tiles
+    # live in SBUF, which the next layer's explicit-address managers overwrite, so a memo hit in
+    # layer >= 1 reads garbage indices (out-of-bounds indirect DMA on device). Rebuild them per layer.
+    reset_trace_state()
+    set_dma_name_scope(f"L{i}_")
+    sbm = SbufManager(0, SBUF_KIB * 1024)
+    sbm.set_name_prefix(f"attn{i}_")
+    a, _k, _v = GA.attention_block_tkg(  # _k, _v: the updated caches (aliases of the inputs)
+        h.reshape((B, 1, H)), None, True, EPS, ln1[i],
+        wqkv[i], None, none, None, None,
+        True, EPS, q_norm[i], k_norm[i],
+        cos.reshape((D // 2, B, 1)), sin.reshape((D // 2, B, 1)), True,
+        False, EPS, None, None,
+        False, block_tables, k_cache, v_cache, mask, None,
+        True, kv_rows,  # per-(batch, head) row of the new token in the cache viewed as [nb*kv*blk, d]
+        wo[i], None, none, None, None, False,
+        False,
+        pos_ids=pos_ids, sbm=sbm,
+    )
+    mlp_sbm = SbufManager(0, SBUF_KIB * 1024)
+    mlp_sbm.set_name_prefix(f"mlp{i}_")
+    mo, h2 = M.mlp(
+        a.reshape((B, 1, H)), w_gate[i], w_up[i], w_down[i], ln2[i],
+        fused_add_tensor=h.reshape((B, 1, H)), store_fused_add_result=True,
+        normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm,
+    )
+    hn = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h_L{i}")
+    nl.store(hn, value=nl.add(nl.load(mo.reshape((B, H))), nl.load(h2.reshape((B, H)))))
+    set_dma_name_scope(None)
+    return hn
+
+
+def store_out(h):
+    out = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.shared_hbm)
+    nl.store(out, value=nl.load(h))
+    return out

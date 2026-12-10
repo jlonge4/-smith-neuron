@@ -75,3 +75,56 @@ def test_export_bf16_per_rank(tmp_path):
     import ml_dtypes
     back = raw.view(ml_dtypes.bfloat16).astype(np.float32).reshape(emb["shape"])
     np.testing.assert_allclose(back, ranks[1]["embed"], rtol=1e-2, atol=1e-3)
+
+
+def test_export_staged_manifest(tmp_path):
+    from usmith.runtime.export import export_staged
+    w = {"embed": np.arange(6, dtype=np.float32).reshape(2, 3), "mask": np.ones((1, 2), np.uint8)}
+    calls = [{"neff": "prep", "bind": {"output_0": "x0"}}, {"neff": "head", "bind": {"output_0": "next_tokens"}}]
+    m = export_staged(tmp_path, w, {"embed": "fp32", "mask": "uint8"}, {"l0.k_cache": ((4, 2), "bf16")},
+                      neffs={"prep": "neff/prep.neff", "head": "neff/head.neff"}, calls=calls,
+                      layout={"page_size": 2, "num_pages": 4, "max_pages_per_seq": 2},
+                      paged_kv={"heads": 1, "page_size": 2}, vocab=3)
+    assert m["programs"]["decode:1"]["calls"] == calls
+    assert m["programs"]["prefill:1"] == {"same_as": "decode:1"}
+    res = {r["name"]: r for r in m["resident"]}
+    assert res["embed"]["bytes"] == 24 and (tmp_path / "rank0/embed.bin").stat().st_size == 24
+    assert res["mask"]["dtype"] == "uint8" and res["l0.k_cache"] == {
+        "name": "l0.k_cache", "kind": "state", "shape": [4, 2], "dtype": "bf16", "bytes": 16, "files": []}
+    with pytest.raises(KeyError):
+        export_staged(tmp_path, {}, {}, {}, neffs={}, calls=calls, layout={})
+
+
+def test_qwen3_device_calls_chain():
+    from engines.qwen3_8b import device as dv
+    calls = dv.calls()
+    assert [c["neff"] for c in calls] == ["prep"] + ["attn", "mlp"] * dv.LAYERS + ["head"]
+    written = {"x0"}  # prep
+    for i in range(dv.LAYERS):
+        a, mm = calls[1 + 2 * i]["bind"], calls[2 + 2 * i]["bind"]
+        assert a["x"] in written and a["x"] == mm["x"] and mm["output_0"] != mm["x"]
+        assert a["k_cache"] == mm["k_cache"] == f"l{i}.k_cache"
+        written.add(mm["output_0"])
+    assert calls[-1]["bind"]["x"] == calls[-2]["bind"]["output_0"]
+
+
+def test_qwen3_device_mega_calls():
+    from engines.qwen3_8b import device as dv
+    calls = dv.calls_mega()
+    assert [c["neff"] for c in calls] == list(dv.PARTS["mega"])
+    assert calls[1]["bind"]["x"] == calls[0]["bind"]["output_0"]
+    assert calls[2]["bind"]["x"] == calls[1]["bind"]["output_0"] != calls[1]["bind"]["x"]
+    assert calls[2]["bind"]["output_0"] == "next_tokens"
+
+
+def test_qwen3_layers_source_per_layer_caches():
+    import ast
+
+    from engines.qwen3_8b import device as dv
+    fn = next(n for n in ast.parse(dv.layers_source(3)).body if isinstance(n, ast.FunctionDef))
+    args = [a.arg for a in fn.args.args]
+    assert args[-6:] == ["k_cache_0", "k_cache_1", "k_cache_2", "v_cache_0", "v_cache_1", "v_cache_2"]
+    ret = fn.body[-1]
+    assert isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple) and len(ret.value.elts) == 7
+    bind = dv.calls_mega()[1]["bind"]
+    assert bind["k_cache_35"] == "l35.k_cache" and bind["v_cache_0"] == "l0.v_cache"

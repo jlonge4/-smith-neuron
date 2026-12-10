@@ -18,6 +18,7 @@ import json
 import sys
 import urllib.request
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
@@ -63,15 +64,30 @@ def main():
     ap.add_argument("--url", required=True, help="the engine under test (usmith-serve)")
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--min-top1", type=float, default=0.99)
+    ap.add_argument("--ref-cache", help="JSON file for the reference tokens: read if present, else written")
     a = ap.parse_args()
     camp = load(a.campaign)
     path = camp.cfg["model_path"]
     mcfg = Qwen3Config.from_hf(path)
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(path)
-    ids = [tok.encode(p) for p in PROMPTS]
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(f"{path}/tokenizer.json")
+    ids = [tok.encode(p).ids for p in PROMPTS]
     got = engine_tokens(a.url, ids, a.tokens)
-    ref = reference(camp, mcfg, path, ids, a.tokens)
+    cache = Path(a.ref_cache) if a.ref_cache else None
+    key = {"prompts": ids, "tokens": a.tokens}
+    if cache and cache.exists() and json.loads(cache.read_text())["key"] == key:
+        ref = json.loads(cache.read_text())["ref"]
+    else:
+        ref = reference(camp, mcfg, path, ids, a.tokens)
+        if cache:
+            cache.write_text(json.dumps({"key": key, "ref": ref}))
+    for p, r, g in zip(PROMPTS, ref, got):
+        first = next((i for i, (x, y) in enumerate(zip(r, g)) if x != y), None)
+        where = "identical" if first is None else f"first divergence at token {first}"
+        print(f"{p[:40]!r}: {where}")
+        if first is not None:
+            print(f"  reference: {tok.decode(r[max(0, first - 4):first + 8])!r}")
+            print(f"  engine:    {tok.decode(g[max(0, first - 4):first + 8])!r}")
     agree = np.mean([x == y for r, g in zip(ref, got) for x, y in zip(r, g)])
     exact = all(r == g for r, g in zip(ref, got))
     print(f"exact greedy match: {exact}; top-1 agreement {agree:.4f}")

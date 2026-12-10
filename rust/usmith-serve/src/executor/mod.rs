@@ -3,6 +3,7 @@
 #[cfg(feature = "neuron")]
 pub mod nrt;
 pub mod pyref;
+pub mod staged;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Phase {

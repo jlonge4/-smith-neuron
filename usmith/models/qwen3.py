@@ -242,12 +242,30 @@ def weights_from_hf_state_dict(sd: dict, cfg: Qwen3Config, lay: Layout, rank: in
 
 def load_hf_checkpoint(path: str | Path, cfg: Qwen3Config, lay: Layout, rank: int = 0) -> dict:
     """Load safetensors shards from a local HF snapshot directory."""
-    from safetensors.numpy import load_file  # local import: optional dependency
-
     sd = {}
     for f in sorted(Path(path).glob("*.safetensors")):
-        sd.update(load_file(str(f)))
+        sd.update(read_safetensors(f))
     return weights_from_hf_state_dict(sd, cfg, lay, rank)
+
+
+def read_safetensors(path: str | Path) -> dict:
+    """Arrays of one safetensors file, memory-mapped. Reads the format directly (8-byte header
+    length, JSON header, raw data) because ``safetensors.numpy`` cannot represent bfloat16."""
+    import ml_dtypes
+
+    dtypes = {"BF16": ml_dtypes.bfloat16, "F16": np.float16, "F32": np.float32, "F64": np.float64,
+              "I64": np.int64, "I32": np.int32, "I16": np.int16, "I8": np.int8, "U8": np.uint8,
+              "BOOL": np.bool_, "F8_E4M3": ml_dtypes.float8_e4m3fn}
+    raw = np.memmap(path, dtype=np.uint8, mode="r")
+    n = int(raw[:8].view(np.uint64)[0])
+    header = json.loads(bytes(raw[8:8 + n]))
+    out = {}
+    for name, t in header.items():
+        if name == "__metadata__":
+            continue
+        a, b = t["data_offsets"]
+        out[name] = raw[8 + n + a:8 + n + b].view(dtypes[t["dtype"]]).reshape(t["shape"])
+    return out
 
 
 def random_weights(cfg: Qwen3Config, lay: Layout, seed: int = 0) -> dict:

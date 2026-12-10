@@ -1,0 +1,274 @@
+//! Manifest form of a step and the host-side logic of running it, independent of libnrt
+//! (so it is tested on CPU). The `nrt` executor does the device work.
+//!
+//! A step program is an ordered list of calls. Each call runs one NEFF; its `bind` map renames
+//! NEFF tensor names (for an aliased tensor, the name without `.must_alias_input`) to step
+//! tensor names. Unbound names keep their own name. A step tensor name resolves, in order, to:
+//!
+//! 1. a resident tensor (weights, KV cache), shared by every program;
+//! 2. a step input the executor writes each step ([`ENGINE_INPUTS`], plus [`DERIVED_INPUTS`]
+//!    when the program declares `paged_kv`);
+//! 3. an activation: a device buffer of this program, created by the first call that writes it
+//!    and read by later calls. Reading one before any call writes it is a load error.
+//!
+//! The program's result is the activation `next_tokens` (one i32 per row).
+//!
+//! The single-NEFF form `{"neff", "outputs": [{name, neff_name}]}` is one call binding each
+//! `neff_name` to its program name. `{"same_as": "decode:1"}` reuses another program.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use super::Phase;
+
+/// Names the engine writes every step (`StepInputs::named`); prefill's `block_table` is
+/// stored as `block_tables` when the program has no `block_table` tensor.
+pub const ENGINE_INPUTS: [&str; 6] = ["tokens", "positions", "slots", "block_tables", "block_table", "seq_lens"];
+
+/// Inputs computed on the host from the engine inputs for a head-major paged KV cache
+/// `[pages, heads, page_size, d]` (the layout nkilib's attention_block_tkg reads):
+/// * `positions_f32`: positions as f32;
+/// * `block_tables_hm` `[B, heads, pages_per_seq]`: `page * heads + g` (per-head page index);
+/// * `kv_rows` `[B * heads]`: row of the new token's slot for head g in the cache viewed as
+///   `[pages * heads * page_size, d]`.
+pub const DERIVED_INPUTS: [&str; 3] = ["positions_f32", "block_tables_hm", "kv_rows"];
+
+pub const NEXT_TOKENS: &str = "next_tokens";
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PagedKv {
+    pub heads: usize,
+    pub page_size: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CallSpec {
+    pub neff: String,
+    #[serde(default)]
+    pub bind: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+pub struct OutputSpec {
+    pub name: String,
+    pub neff_name: String,
+}
+
+#[derive(Deserialize)]
+pub struct ProgramSpec {
+    neff: Option<String>,
+    #[serde(default)]
+    outputs: Vec<OutputSpec>,
+    #[serde(default)]
+    calls: Vec<CallSpec>,
+    same_as: Option<String>,
+    paged_kv: Option<PagedKv>,
+}
+
+/// One program after normalization: NEFF keys (into the manifest's `neffs`) and calls.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub calls: Vec<CallSpec>,
+    pub paged_kv: Option<PagedKv>,
+}
+
+pub fn parse_key(k: &str) -> Result<(Phase, usize)> {
+    let (p, b) = k.split_once(':').context("program key must be phase:bucket")?;
+    let phase = match p {
+        "decode" => Phase::Decode,
+        "prefill" => Phase::Prefill,
+        _ => bail!("unknown phase {p}"),
+    };
+    Ok((phase, b.parse()?))
+}
+
+/// Normalize the manifest's programs. Returns the plans, which (phase, bucket) runs which
+/// plan, and the full NEFF table (manifest `neffs` plus one entry per single-NEFF program).
+#[allow(clippy::type_complexity)]
+pub fn plans(
+    programs: &HashMap<String, ProgramSpec>,
+    neffs: &HashMap<String, String>,
+) -> Result<(Vec<Plan>, HashMap<(Phase, usize), usize>, HashMap<String, String>)> {
+    let mut neffs = neffs.clone();
+    let mut out = Vec::new();
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut keys: Vec<&String> = programs.keys().collect();
+    keys.sort();
+    for k in &keys {
+        let spec = &programs[*k];
+        if spec.same_as.is_some() {
+            continue;
+        }
+        let calls = match (&spec.neff, spec.calls.is_empty()) {
+            (Some(path), true) => {
+                let nk = format!("program:{k}");
+                neffs.insert(nk.clone(), path.clone());
+                let bind = spec.outputs.iter().map(|o| (o.neff_name.clone(), o.name.clone())).collect();
+                vec![CallSpec { neff: nk, bind }]
+            }
+            (None, false) => spec.calls.clone(),
+            _ => bail!("program {k}: give exactly one of `neff` or `calls`"),
+        };
+        for c in &calls {
+            if !neffs.contains_key(&c.neff) {
+                bail!("program {k}: call uses unknown NEFF {}", c.neff);
+            }
+        }
+        by_name.insert(k.as_str(), out.len());
+        out.push(Plan {
+            calls,
+            paged_kv: spec.paged_kv.clone(),
+        });
+    }
+    let mut index = HashMap::new();
+    for k in keys {
+        let target = programs[k].same_as.as_deref().unwrap_or(k);
+        let i = *by_name
+            .get(target)
+            .with_context(|| format!("program {k}: same_as {target} is not a program with calls"))?;
+        index.insert(parse_key(k)?, i);
+    }
+    Ok((out, index, neffs))
+}
+
+/// What a NEFF tensor binds to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Resident(String),
+    Input(String),
+    Activation(String),
+}
+
+/// Resolve NEFF tensor `neff_name` of `call` (suffix `.must_alias_input` stripped by the caller).
+pub fn resolve(call: &CallSpec, base: &str, is_resident: impl Fn(&str) -> bool, paged: bool) -> Target {
+    let name = call.bind.get(base).map(String::as_str).unwrap_or(base);
+    if is_resident(name) {
+        Target::Resident(name.to_string())
+    } else if ENGINE_INPUTS.contains(&name) || (paged && DERIVED_INPUTS.contains(&name)) {
+        Target::Input(name.to_string())
+    } else {
+        Target::Activation(name.to_string())
+    }
+}
+
+fn i32_bytes(v: &[i32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Host bytes for every step input of a `bucket`-row step: the engine's inputs as given and,
+/// with `paged`, the derived ones.
+pub fn step_input_bytes(
+    named: &[(&'static str, &[i32])],
+    bucket: usize,
+    paged: Option<&PagedKv>,
+) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let mut out: Vec<(&'static str, Vec<u8>)> = named.iter().map(|(n, d)| (*n, i32_bytes(d))).collect();
+    let Some(kv) = paged else { return Ok(out) };
+    let get = |n: &str| named.iter().find(|(k, _)| *k == n).map(|(_, d)| *d);
+    let pos = get("positions").context("paged_kv needs positions")?;
+    let slots = get("slots").context("paged_kv needs slots")?;
+    let table = get("block_tables")
+        .or_else(|| get("block_table"))
+        .context("paged_kv needs block tables")?;
+    if table.len() % bucket != 0 || slots.len() != bucket || pos.len() != bucket {
+        bail!("paged_kv: inputs do not have {bucket} rows");
+    }
+    let mpp = table.len() / bucket;
+    let (h, ps) = (kv.heads as i32, kv.page_size as i32);
+    out.push(("positions_f32", pos.iter().flat_map(|&p| (p as f32).to_le_bytes()).collect()));
+    let mut hm = Vec::with_capacity(bucket * kv.heads * mpp);
+    for b in 0..bucket {
+        for g in 0..h {
+            hm.extend(table[b * mpp..(b + 1) * mpp].iter().map(|&p| p * h + g));
+        }
+    }
+    out.push(("block_tables_hm", i32_bytes(&hm)));
+    let rows: Vec<i32> = slots
+        .iter()
+        .flat_map(|&s| (0..h).map(move |g| ((s / ps) * h + g) * ps + s % ps))
+        .collect();
+    out.push(("kv_rows", i32_bytes(&rows)));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progs(json: &str) -> HashMap<String, ProgramSpec> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn single_neff_program_is_one_call_binding_outputs() {
+        let p = progs(r#"{"decode:1": {"neff": "a.neff", "inputs": [], "outputs": [{"name": "next_tokens", "neff_name": "output_0"}]}}"#);
+        let (plans, index, neffs) = plans(&p, &HashMap::new()).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(index[&(Phase::Decode, 1)], 0);
+        let c = &plans[0].calls[0];
+        assert_eq!(neffs[&c.neff], "a.neff");
+        assert_eq!(c.bind["output_0"], "next_tokens");
+    }
+
+    #[test]
+    fn staged_program_and_same_as() {
+        let p = progs(
+            r#"{"decode:1": {"calls": [{"neff": "prep", "bind": {"output_0": "x0"}}, {"neff": "head"}],
+                              "paged_kv": {"heads": 8, "page_size": 32}},
+                "prefill:1": {"same_as": "decode:1"}}"#,
+        );
+        let neffs: HashMap<String, String> = [("prep", "p.neff"), ("head", "h.neff")]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        let (plans, index, _) = plans(&p, &neffs).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(index[&(Phase::Prefill, 1)], index[&(Phase::Decode, 1)]);
+        assert_eq!(plans[0].paged_kv, Some(PagedKv { heads: 8, page_size: 32 }));
+        let bad = progs(r#"{"decode:1": {"calls": [{"neff": "nope"}]}}"#);
+        assert!(super::plans(&bad, &neffs).is_err());
+        let dangling = progs(r#"{"prefill:1": {"same_as": "decode:1"}}"#);
+        assert!(super::plans(&dangling, &neffs).is_err());
+    }
+
+    #[test]
+    fn resolve_order_resident_input_activation() {
+        let c = CallSpec {
+            neff: "attn".into(),
+            bind: [("k_cache", "l3.k_cache"), ("pos_ids", "positions_f32"), ("output_0", "a")]
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let res = |n: &str| n.starts_with("l3.") || n == "mask";
+        assert_eq!(resolve(&c, "k_cache", res, true), Target::Resident("l3.k_cache".into()));
+        assert_eq!(resolve(&c, "mask", res, true), Target::Resident("mask".into()));
+        assert_eq!(resolve(&c, "pos_ids", res, true), Target::Input("positions_f32".into()));
+        assert_eq!(resolve(&c, "pos_ids", res, false), Target::Activation("positions_f32".into()));
+        assert_eq!(resolve(&c, "tokens", res, false), Target::Input("tokens".into()));
+        assert_eq!(resolve(&c, "output_0", res, true), Target::Activation("a".into()));
+    }
+
+    #[test]
+    fn derived_inputs_head_major() {
+        let table = [3, 5, 0, 0];
+        let named: Vec<(&'static str, &[i32])> = vec![
+            ("tokens", &[7][..]),
+            ("positions", &[33][..]),
+            ("slots", &[5 * 32 + 1][..]),
+            ("block_tables", &table[..]),
+        ];
+        let kv = PagedKv { heads: 2, page_size: 32 };
+        let out = step_input_bytes(&named, 1, Some(&kv)).unwrap();
+        let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
+        let ints = |b: Vec<u8>| -> Vec<i32> { b.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect() };
+        assert_eq!(f32::from_le_bytes(get("positions_f32")[..4].try_into().unwrap()), 33.0);
+        assert_eq!(ints(get("block_tables_hm")), vec![6, 10, 0, 0, 7, 11, 1, 1]);
+        // slot = page 5, offset 1 -> rows ((5*2+g)*32+1)
+        assert_eq!(ints(get("kv_rows")), vec![321, 353]);
+        assert_eq!(ints(get("tokens")), vec![7]);
+        assert_eq!(step_input_bytes(&named, 1, None).unwrap().len(), 4);
+    }
+}

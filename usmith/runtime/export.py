@@ -17,6 +17,16 @@ Tensor names are the NEFF's names: ``ident()`` of the program names (``l0.wqkv``
      "resident": [{"name", "kind": "weight"|"state", "shape", "dtype", "bytes", "files": [per rank or []]}]}
 
 State tensors (the KV cache) have no files: the engine allocates them zeroed.
+
+``export_staged`` writes the multi-NEFF form, where a step is an ordered list of NEFF calls
+whose tensors bind to resident tensors, step inputs or activations passed between calls::
+
+    {..., "neffs": {key: path},
+     "programs": {"decode:1": {"calls": [{"neff": key, "bind": {neff_name: step_name}}],
+                               "paged_kv": {"heads", "page_size"}},
+                  "prefill:1": {"same_as": "decode:1"}}}
+
+(rust/usmith-serve/src/executor/staged.rs has the binding rules.)
 The engine binds NEFF tensors by the names the NEFF reports; a state tensor the
 step kernel returns appears as ``<name>.must_alias_input`` plus output ``<name>``
 and is updated in place (see rust/usmith-serve/src/executor/nrt.rs).
@@ -32,7 +42,7 @@ import numpy as np
 
 from ..graph.lower_nki import ident, neff_output_name
 
-DTYPE_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "int32": 4, "fp8": 1, "int8": 1}
+DTYPE_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "int32": 4, "fp8": 1, "int8": 1, "uint8": 1}
 
 
 def _np_dtype(dt: str):
@@ -85,6 +95,43 @@ def export(campaign, programs: dict, weights_by_rank: list, out_dir, neff_dir=No
     manifest = {"tp": tp, "layout": asdict(campaign.layout), "decode_buckets": campaign.decode_buckets(),
                 "prefill_buckets": campaign.prefill_buckets(), "vocab": vocab, "eos_id": eos_id,
                 "tokenizer": tokenizer, "programs": progs, "resident": resident}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    return manifest
+
+
+def _write_resident(out: Path, weights: dict, dtypes: dict, state: dict) -> list:
+    resident = []
+    (out / "rank0").mkdir(parents=True, exist_ok=True)
+    for name, arr in weights.items():
+        dt = dtypes[name]
+        a = np.ascontiguousarray(np.asarray(arr).astype(np.uint8 if dt == "uint8" else _np_dtype(dt)))
+        rel = f"rank0/{name}.bin"
+        a.tofile(out / rel)
+        resident.append({"name": name, "kind": "weight", "shape": list(a.shape), "dtype": dt,
+                         "bytes": a.nbytes, "files": [rel]})
+    for name, (shape, dt) in state.items():
+        resident.append({"name": name, "kind": "state", "shape": list(shape), "dtype": dt,
+                         "bytes": int(np.prod(shape)) * DTYPE_BYTES[dt], "files": []})
+    return resident
+
+
+def export_staged(out_dir, weights: dict, dtypes: dict, state: dict, neffs: dict, calls: list, layout: dict,
+                  paged_kv: dict | None = None, buckets=(1,), vocab=None, eos_id=None, tokenizer=None) -> dict:
+    """TP1 multi-NEFF manifest: one decode program per bucket (``calls``); prefill buckets run the
+    same calls one token per step (``same_as``). ``weights``: name -> array (written in
+    ``dtypes[name]``); ``state``: name -> (shape, dtype), allocated zeroed by the engine."""
+    out = Path(out_dir)
+    calls_used = {c["neff"] for c in calls}
+    if calls_used - set(neffs):
+        raise KeyError(f"calls use NEFFs with no path: {sorted(calls_used - set(neffs))}")
+    progs = {}
+    for b in buckets:
+        progs[f"decode:{b}"] = {"calls": calls, **({"paged_kv": paged_kv} if paged_kv else {})}
+        progs[f"prefill:{b}"] = {"same_as": f"decode:{b}"}
+    manifest = {"tp": 1, "layout": {"tp": 1, **layout}, "decode_buckets": list(buckets),
+                "prefill_buckets": list(buckets), "vocab": vocab, "eos_id": eos_id, "tokenizer": tokenizer,
+                "neffs": neffs, "programs": progs, "resident": _write_resident(out, weights, dtypes, state)}
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
     return manifest

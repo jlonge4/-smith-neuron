@@ -3,25 +3,43 @@
 The coordinator keeps this file current. It rereads it after every context compaction.
 
 ## Phase
-Phase 0: in progress. First device bring-up done on trn2.3xlarge (2026-12-09), on the probe path
-below, not yet on the campaign's TP4 configuration or through `usmith-serve`.
+Phase 0: in progress. v0 serves the whole model on device through `usmith-serve` (trn2.3xlarge,
+2026-12-09), at TP1 on one core, not yet the campaign's TP4 configuration.
 
-## Device results so far (probe path, not the campaign config)
-trn2.3xlarge, one NeuronCore, LNC1, TP1, B=1 decode, bf16 HF Qwen3-8B, nkilib kernels from the
-container, `scripts/probe/qwen3_layer.py` + `examples/qwen3_decode` (36 layers x {attention, MLP} NEFFs,
-embedding and final norm + lm_head on the host):
+## On device (TP1, B=1, LNC1, one NeuronCore, trn2.3xlarge)
+`python -m engines.qwen3_8b.device build --model-path <HF snapshot> -o <dir> [--mode mega|split]`
+compiles the NEFFs from container nkilib kernels and exports weights + a staged manifest;
+`usmith-serve --executor nrt` runs it (serve with `NEURON_LOGICAL_NC_CONFIG=1`). Everything runs on
+device; activations pass between NEFFs in shared device buffers.
 
-* Logits vs NumPy fp32 reference: last-token max rel err 6.2e-3, top-5 identical (' Paris', ...),
-  final-hidden cosine >= 0.99987 every step. LNC2 build also correct (4.9e-3), same speed.
-* Decode step: 44.6 ms device exec (attention 388 us + MLP 939 us per layer), ~48 ms wall with host I/O.
-* Measured HBM roof (`scripts/probe/hbm_roof.py`, 512 MiB HBM->HBM copy, read+write): 648 GB/s at LNC1.
-  Weight floor 13.89 GB / 648 GB/s = 21.4 ms, so the step runs at 48% of the measured roof
-  (MLP 321 GB/s = 50%, attention 216 GB/s = 33%). LNC2 roof not measured yet (copy kernel not sharded).
+* **v1 `mega` (current), 3 NEFFs per token:** prep (embedding + RoPE gathers) -> all 36 decoder layers
+  in one NEFF (KV slot written in-kernel) -> head (final norm, lm_head, argmax). Decode step p50
+  42.2 ms. Benchmark (`bench/v1_mega_tp1.jsonl`): interactivity p90 22.78, 22.79 tok/s, TTFT p90 44.9, 44.7 s (repeat 3 running).
+  Greedy tokens identical to v0 for 64 tokens on 3 of the 4 gate prompts; "Trainium is" diverges at
+  token 19 (different bf16 kernels; see the logit gate below).
+  How the 36 layers fit in one NEFF (each step was a compile or device failure first; TACTICS):
+  nkilib's gpt_oss giga-kernel fork of attention_block_tkg (names its DMAs, writes the KV slot);
+  per layer a DMA name scope plus SBUF and HBM name prefixes (mlp gets its own prefixed manager);
+  explicit-address 200 KiB SBUF managers for attention and MLP (auto-allocated attention overflows
+  SBUF next to mlp's fixed-address 200 KiB); each layer's KV cache its own kernel argument (generated
+  signature, `device.layers_source`); and the fork's block-table memos reset per layer (they hold SBUF
+  tiles the next layer's managers overwrite: out-of-bounds indirect DMA on device otherwise).
+* **v0 `split`, 74 NEFFs per token:** prep -> 36 x {attention, MLP + KV slot write by indirect DMA}
+  -> head. Decode step p50 49.6 ms. Benchmark (`bench/v0_device_tp1*.json*`): interactivity p90
+  19.92 tok/s (19.92, 20.05, 19.90), TTFT p90 51.4 s.
+* Prefill runs one token per step (no prefill kernel yet), so TTFT at ISL 1024 is ~43-51 s.
+* Measured HBM roof (`scripts/probe/hbm_roof.py`, copy kernel): 648 GB/s at LNC1. Weight floor
+  (13.89 GB layers + 1.24 GB lm_head) ~23.4 ms; v1 runs at ~55% of the measured roof.
+* Logit gate (`scripts/logit_gate.py`, v0 engine): FAILED, exact greedy match false, top-1 agreement
+  0.824. Rerun with per-prompt divergence report in progress (`--ref-cache`).
+* Not comparable to the campaign goal yet: 1 core at TP1, and the baselines are not measured.
 
 ## Current best
 | version | commit | decode step (us) | ideal floor (us) | interactivity p90 (tok/s) | TTFT p90 (s) |
 |---|---|---|---|---|---|
 | v0 (reference program) | - | - | 6576 (spec roofs, trn3, kv 2048) | - | - |
+| v0 split, TP1 1 core (not the TP4 config) | 2026-12-09 | 49600 | ~23400 (measured roof, LNC1) | 19.92 (median of 3; 19.92, 20.05, 19.90) | 51.4 (prefill one token per step) |
+| v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | ~23400 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 
 ## Baselines (tuned)
 | engine | config | interactivity p90 | TTFT p90 | notes |
@@ -37,14 +55,14 @@ embedding and final norm + lm_head on the host):
 - [ ] Phase 0.5 v0 benchmark + ranked directions
 
 ## Open directions (ranked by attributed gap)
-Gap at TP1/B=1 on the probe path: 44.6 ms measured vs 21.4 ms measured-roof floor.
-1. MLP at 50% of roof (939 us/layer vs 466 us floor): ~17 ms of the gap. Execution: profile mlp_tkg.
-2. Attention block at 33% of roof (388 us/layer vs 130 us floor): ~9 ms. Execution: profile.
-3. Host round trips between the 72 NEFFs per token: ~3.5 ms wall. One NEFF per step needs nkilib's
-   per-layer DMA name scoping (gpt_oss mega kernel copy) and an attention+MLP split that fits SBUF.
-4. In-kernel block KV write (`update_cache=True`) fails to compile (NCC_IBIR158); the host writes the
-   slot today.
-5. TP4 (the campaign's layout) and LNC2 sharding are not exercised yet.
+Gap at TP1/B=1: 42.2 ms measured vs ~23.4 ms measured-roof floor (v1).
+0. Logit gate fails (see above): find where the device diverges from the fp32 reference first.
+1. MLP well below roof (v0: 939 us/layer vs 466 us floor, ~17 ms): profile the layers NEFF.
+2. Attention block below roof (v0: 388 us/layer vs 130 us floor, ~9 ms): profile.
+3. Prefill: one token per step today (TTFT ~43 s at ISL 1024). Needs a prefill NEFF (segmented CTE).
+4. The all-layers kernel is generated by `engines/qwen3_8b/device.py`, not yet by `usmith lower` from
+   the step graph; moving the recipe into the factory is what makes it reusable for the next model.
+5. TP4 (the campaign's layout) and LNC2 are not exercised yet.
 
 ## Changes approved by the human
 - 2026-12-09: serving moved to the Rust engine (`rust/usmith-serve`); `NrtpyExecutor` and the Python

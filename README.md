@@ -44,15 +44,17 @@ First target: **Qwen/Qwen3-8B**, to beat tuned **vllm-neuron** and **sglang-neur
 * **Rust serving engine** (`rust/usmith-serve`): OpenAI-compatible server, continuous batching, KV pages
   and the step loop. On CPU it drives the reference kernels through the Python step worker and matches
   the Python engine token for token (`tests/parity.rs`). The `nrt` executor (feature `neuron`) loads one
-  NEFF per bucket per rank with libnrt.
+  NEFF per bucket per rank with libnrt, or a staged step: an ordered list of NEFF calls that pass
+  activations in device buffers (`executor/staged.rs`).
 
-**On hardware so far** (trn2.3xlarge, `scripts/probe`, `examples/`): the `nrt` binding code loads
-NEFFs, binds tensors by NEFF name, updates aliased state in place and runs a 2-rank all-reduce through
-`nrt_load_collectives`. Qwen3-8B decode (TP1, B=1, one NeuronCore, nkilib kernels, 36 layers as
-attention + MLP NEFFs, embedding and lm_head on the host) produces logits that match a NumPy reference
-(top-5 identical) at 44.6 ms per token, against a 21.4 ms floor from a measured 648 GB/s HBM copy roof.
-Not yet on device: the campaign's TP4 layout, the step-graph lowering, `usmith-serve` end to end, and
-any benchmark against the baselines. Details: `campaigns/qwen3-8b-latency/STATUS.md`.
+**On hardware so far** (trn2.3xlarge): `usmith-serve` serves Qwen3-8B with the whole forward pass on
+device (TP1, B=1, one NeuronCore at LNC1; `engines/qwen3_8b/device.py`, nkilib kernels) as 3 NEFF
+calls per token: embedding + RoPE gathers, all 36 decoder layers in one NEFF (KV written in-kernel),
+and final norm + lm_head + argmax. The decode step is 42.2 ms against a ~23.4 ms floor from a measured
+648 GB/s HBM copy roof. Prefill runs one token per step, so TTFT at ISL 1024 is ~43 s. The logit gate
+does not pass yet. Not yet on device: the campaign's TP4 layout, a prefill kernel, generating the
+all-layers kernel from the step graph (`usmith lower`), and any benchmark against the baselines.
+Details: `campaigns/qwen3-8b-latency/STATUS.md`.
 
 ## Quickstart
 

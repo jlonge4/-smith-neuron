@@ -33,6 +33,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
 use crate::config::{Layout, ModelInfo};
 
@@ -125,7 +126,10 @@ pub fn close() {
 }
 
 /// A device tensor owned by this process.
-pub struct DevTensor(*mut NrtTensor);
+pub struct DevTensor {
+    ptr: *mut NrtTensor,
+    size: usize,
+}
 
 impl DevTensor {
     pub fn alloc(vnc: i32, size: usize, name: &str) -> Result<Self> {
@@ -135,17 +139,20 @@ impl DevTensor {
             unsafe { nrt_tensor_allocate(NRT_TENSOR_PLACEMENT_DEVICE, vnc, size, c.as_ptr(), &mut t) },
             &format!("nrt_tensor_allocate({name})"),
         )?;
-        Ok(DevTensor(t))
+        Ok(DevTensor { ptr: t, size })
+    }
+    pub fn size(&self) -> usize {
+        self.size
     }
     pub fn write(&self, bytes: &[u8], offset: usize) -> Result<()> {
         ck(
-            unsafe { nrt_tensor_write(self.0, bytes.as_ptr().cast(), offset, bytes.len()) },
+            unsafe { nrt_tensor_write(self.ptr, bytes.as_ptr().cast(), offset, bytes.len()) },
             "nrt_tensor_write",
         )
     }
     pub fn read(&self, buf: &mut [u8], offset: usize) -> Result<()> {
         ck(
-            unsafe { nrt_tensor_read(self.0, buf.as_mut_ptr().cast(), offset, buf.len()) },
+            unsafe { nrt_tensor_read(self.ptr, buf.as_mut_ptr().cast(), offset, buf.len()) },
             "nrt_tensor_read",
         )
     }
@@ -164,7 +171,7 @@ impl DevTensor {
 
 impl Drop for DevTensor {
     fn drop(&mut self) {
-        unsafe { nrt_tensor_free(&mut self.0) }
+        unsafe { nrt_tensor_free(&mut self.ptr) }
     }
 }
 
@@ -179,7 +186,7 @@ impl TensorSet {
     fn add(&self, name: &str, t: &DevTensor) -> Result<()> {
         let c = CString::new(name)?;
         ck(
-            unsafe { nrt_add_tensor_to_tensor_set(self.0, c.as_ptr(), t.0) },
+            unsafe { nrt_add_tensor_to_tensor_set(self.0, c.as_ptr(), t.ptr) },
             &format!("add {name} to tensor set"),
         )
     }
@@ -215,6 +222,13 @@ impl LoadedNeff {
     /// match a resident tensor (directly or as `<resident>.must_alias_input`)
     /// bind to it, everything else gets an owned device buffer.
     pub fn load(neff: &[u8], vnc: i32, rank: usize, tp: usize, resident: &HashMap<String, DevTensor>) -> Result<Self> {
+        let mut ln = Self::open(neff, vnc, rank, tp)?;
+        ln.bind(vnc, |_, base| resident.get(base))?;
+        Ok(ln)
+    }
+
+    /// Load `neff` with nothing bound yet (`tensors` is filled in).
+    pub fn open(neff: &[u8], vnc: i32, rank: usize, tp: usize) -> Result<Self> {
         let mut model = std::ptr::null_mut();
         if tp > 1 {
             ck(
@@ -237,27 +251,35 @@ impl LoadedNeff {
                 "nrt_load",
             )?;
         }
-        let tensors = tensor_info(model)?;
-        let (in_set, out_set) = (TensorSet::new()?, TensorSet::new()?);
-        let mut owned = HashMap::new();
-        for t in &tensors {
-            let set = if t.is_input { &in_set } else { &out_set };
+        let mut ln = LoadedNeff {
+            model,
+            tensors: Vec::new(),
+            owned: HashMap::new(),
+            in_set: TensorSet::new()?,
+            out_set: TensorSet::new()?,
+        };
+        ln.tensors = tensor_info(model)?;
+        Ok(ln)
+    }
+
+    /// Bind every tensor: `lookup(info, base name)` gives the device tensor to use (`base` is the
+    /// name without `.must_alias_input`); where it gives none, the NEFF gets an owned buffer.
+    pub fn bind<'a>(&mut self, vnc: i32, lookup: impl Fn(&TensorInfo, &str) -> Option<&'a DevTensor>) -> Result<()> {
+        for t in &self.tensors {
+            let set = if t.is_input { &self.in_set } else { &self.out_set };
             let base = t.name.strip_suffix(MUST_ALIAS_SUFFIX).unwrap_or(&t.name);
-            if let Some(r) = resident.get(base) {
-                set.add(&t.name, r)?;
+            if let Some(d) = lookup(t, base) {
+                if d.size() != t.size {
+                    bail!("{}: bound tensor has {} bytes, NEFF expects {}", t.name, d.size(), t.size);
+                }
+                set.add(&t.name, d)?;
             } else {
                 let d = DevTensor::alloc(vnc, t.size, &t.name)?;
                 set.add(&t.name, &d)?;
-                owned.insert(t.name.clone(), d);
+                self.owned.insert(t.name.clone(), d);
             }
         }
-        Ok(LoadedNeff {
-            model,
-            tensors,
-            owned,
-            in_set,
-            out_set,
-        })
+        Ok(())
     }
 
     pub fn execute(&self) -> Result<()> {
@@ -310,24 +332,6 @@ fn tensor_info(model: *mut NrtModel) -> Result<Vec<TensorInfo>> {
 }
 
 #[derive(Deserialize)]
-struct TensorSpec {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct OutputSpec {
-    name: String,
-    neff_name: String,
-}
-
-#[derive(Deserialize)]
-struct ProgramSpec {
-    neff: String,
-    inputs: Vec<TensorSpec>,
-    outputs: Vec<OutputSpec>,
-}
-
-#[derive(Deserialize)]
 struct ResidentSpec {
     name: String,
     kind: String,
@@ -344,6 +348,8 @@ struct Manifest {
     vocab: Option<usize>,
     eos_id: Option<i32>,
     tokenizer: Option<String>,
+    #[serde(default)]
+    neffs: HashMap<String, String>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
 }
@@ -351,24 +357,98 @@ struct Manifest {
 struct SendPtr(*const LoadedNeff);
 unsafe impl Send for SendPtr {}
 
+/// One step program loaded on every rank (see `staged`).
+struct Program {
+    // field order = drop order: NEFFs (and their tensor sets) before the buffers they bind
+    /// `calls[c][r]`: call c on rank r.
+    calls: Vec<Vec<LoadedNeff>>,
+    /// Per rank: step inputs the host writes, and activations passed between calls.
+    inputs: Vec<HashMap<String, DevTensor>>,
+    acts: Vec<HashMap<String, DevTensor>>,
+    paged_kv: Option<staged::PagedKv>,
+}
+
 pub struct NrtExecutor {
-    // field order = drop order: NEFFs (and their sets) before resident tensors
-    /// Per bucket: one loaded NEFF per rank, and the NEFF name of `next_tokens`.
-    programs: HashMap<(Phase, usize), (Vec<LoadedNeff>, String)>,
+    // field order = drop order: programs before resident tensors
+    programs: Vec<Program>,
+    index: HashMap<(Phase, usize), usize>,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
 // Raw libnrt handles are used from the engine thread and the scoped rank threads only.
 unsafe impl Send for NrtExecutor {}
 
-fn parse_key(k: &str) -> Result<(Phase, usize)> {
-    let (p, b) = k.split_once(':').context("program key must be phase:bucket")?;
-    let phase = match p {
-        "decode" => Phase::Decode,
-        "prefill" => Phase::Prefill,
-        _ => bail!("unknown phase {p}"),
+fn load_program(
+    key: &str,
+    plan: &Plan,
+    neffs: &HashMap<String, Vec<u8>>,
+    resident: &[HashMap<String, DevTensor>],
+    start_core: i32,
+) -> Result<Program> {
+    let tp = resident.len();
+    let paged = plan.paged_kv.is_some();
+    let mut p = Program {
+        calls: Vec::with_capacity(plan.calls.len()),
+        inputs: (0..tp).map(|_| HashMap::new()).collect(),
+        acts: (0..tp).map(|_| HashMap::new()).collect(),
+        paged_kv: plan.paged_kv.clone(),
     };
-    Ok((phase, b.parse()?))
+    for (ci, call) in plan.calls.iter().enumerate() {
+        let what = || format!("{key} call {ci} ({})", call.neff);
+        let mut ranks = Vec::with_capacity(tp);
+        for (r, res) in resident.iter().enumerate() {
+            let vnc = start_core + r as i32;
+            let mut ln = LoadedNeff::open(&neffs[&call.neff], vnc, r, tp).with_context(what)?;
+            let target = |t: &TensorInfo| {
+                let base = t.name.strip_suffix(MUST_ALIAS_SUFFIX).unwrap_or(&t.name);
+                staged::resolve(call, base, |n| res.contains_key(n), paged)
+            };
+            let mut reads = Vec::new();
+            for t in ln.tensors.iter().filter(|t| t.is_input) {
+                match target(t) {
+                    Target::Input(n) => {
+                        if !p.inputs[r].contains_key(&n) {
+                            p.inputs[r].insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
+                        }
+                    }
+                    Target::Activation(n) => {
+                        if !p.acts[r].contains_key(&n) {
+                            bail!("{}: NEFF input {} reads {n}, which no earlier call writes", what(), t.name);
+                        }
+                        reads.push(n);
+                    }
+                    Target::Resident(_) => {}
+                }
+            }
+            for t in ln.tensors.iter().filter(|t| !t.is_input) {
+                match target(t) {
+                    Target::Input(n) => bail!("{}: NEFF output {} is bound to step input {n}", what(), t.name),
+                    Target::Activation(n) => {
+                        if reads.contains(&n) {
+                            bail!("{}: {n} is both read and written by one call (not aliased)", what());
+                        }
+                        if !p.acts[r].contains_key(&n) {
+                            p.acts[r].insert(n.clone(), DevTensor::alloc(vnc, t.size, &n)?);
+                        }
+                    }
+                    Target::Resident(_) => {}
+                }
+            }
+            let (inputs, acts) = (&p.inputs[r], &p.acts[r]);
+            ln.bind(vnc, |t, _| match target(t) {
+                Target::Resident(n) => res.get(&n),
+                Target::Input(n) => inputs.get(&n),
+                Target::Activation(n) => acts.get(&n),
+            })
+            .with_context(what)?;
+            ranks.push(ln);
+        }
+        p.calls.push(ranks);
+    }
+    if !p.acts[0].contains_key(NEXT_TOKENS) {
+        bail!("{key}: no call writes {NEXT_TOKENS}");
+    }
+    Ok(p)
 }
 
 impl NrtExecutor {
@@ -380,6 +460,15 @@ impl NrtExecutor {
             bail!(
                 "tp={} needs NEURON_RT_ROOT_COMM_ID (single node: 127.0.0.1:62182)",
                 m.tp
+            );
+        }
+        let (plans, index, neff_paths) = staged::plans(&m.programs, &m.neffs)?;
+        let mut neffs = HashMap::new();
+        for (k, rel) in &neff_paths {
+            let path = root.join(rel); // manifest paths are relative to the manifest
+            neffs.insert(
+                k.clone(),
+                std::fs::read(&path).with_context(|| format!("reading NEFF {}", path.display()))?,
             );
         }
         init()?;
@@ -408,39 +497,13 @@ impl NrtExecutor {
             resident.push(ts);
         }
 
-        let mut programs = HashMap::new();
-        for (key, spec) in &m.programs {
-            let k = parse_key(key)?;
-            let neff_path = root.join(&spec.neff); // manifest paths are relative to the manifest
-            let neff = std::fs::read(&neff_path).with_context(|| format!("reading NEFF {}", neff_path.display()))?;
-            let next = spec
-                .outputs
-                .iter()
-                .find(|o| o.name == "next_tokens")
-                .with_context(|| format!("{key}: manifest has no next_tokens output"))?
-                .neff_name
-                .clone();
-            let mut ranks = Vec::with_capacity(m.tp);
-            for (r, res) in resident.iter().enumerate() {
-                let ln = LoadedNeff::load(&neff, start_core + r as i32, r, m.tp, res).with_context(|| key.clone())?;
-                for t in ln
-                    .tensors
-                    .iter()
-                    .filter(|t| t.is_input && ln.owned.contains_key(&t.name))
-                {
-                    if !spec.inputs.iter().any(|i| i.name == t.name) {
-                        bail!(
-                            "{key}: NEFF input {} is neither a program input nor a resident tensor",
-                            t.name
-                        );
-                    }
-                }
-                if !ln.owned.contains_key(&next) {
-                    bail!("{key}: NEFF has no output {next} (next_tokens)");
-                }
-                ranks.push(ln);
-            }
-            programs.insert(k, (ranks, next));
+        let mut names: HashMap<usize, String> = HashMap::new();
+        for (k, i) in &index {
+            names.entry(*i).or_insert_with(|| format!("{}:{}", k.0.as_str(), k.1));
+        }
+        let mut programs = Vec::with_capacity(plans.len());
+        for (i, plan) in plans.iter().enumerate() {
+            programs.push(load_program(&names[&i], plan, &neffs, &resident, start_core)?);
         }
         let info = ModelInfo {
             layout: m.layout,
@@ -452,6 +515,7 @@ impl NrtExecutor {
         Ok((
             NrtExecutor {
                 programs,
+                index,
                 _resident: resident,
             },
             info,
@@ -462,40 +526,51 @@ impl NrtExecutor {
 
 impl Executor for NrtExecutor {
     fn run(&mut self, phase: Phase, bucket: usize, inputs: &StepInputs) -> Result<Vec<i32>> {
-        let (ranks, next) = self
-            .programs
+        let p = &self.programs[*self
+            .index
             .get(&(phase, bucket))
-            .with_context(|| format!("no program {}:{bucket}", phase.as_str()))?;
-        for ln in ranks {
-            for (name, data) in inputs.named(phase) {
-                let t = ln
-                    .owned
-                    .get(name)
-                    .with_context(|| format!("NEFF has no input {name}"))?;
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) };
-                t.write(bytes, 0)?;
+            .with_context(|| format!("no program {}:{bucket}", phase.as_str()))?];
+        let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;
+        for ins in &p.inputs {
+            for (name, b) in &bytes {
+                let key = if *name == "block_table" && !ins.contains_key("block_table") {
+                    "block_tables"
+                } else {
+                    name
+                };
+                if let Some(t) = ins.get(key) {
+                    if t.size() != b.len() {
+                        bail!("step input {key}: {} bytes, NEFF expects {}", b.len(), t.size());
+                    }
+                    t.write(b, 0)?;
+                }
             }
         }
-        let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
-        let results: Vec<Result<()>> = std::thread::scope(|s| {
-            let hs: Vec<_> = ptrs
-                .into_iter()
-                .map(|p| {
-                    s.spawn(move || {
-                        let p = p;
-                        unsafe { &*p.0 }.execute()
+        for (ci, ranks) in p.calls.iter().enumerate() {
+            if ranks.len() == 1 {
+                ranks[0].execute().with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
+                continue;
+            }
+            let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
+            let results: Vec<Result<()>> = std::thread::scope(|s| {
+                let hs: Vec<_> = ptrs
+                    .into_iter()
+                    .map(|p| {
+                        s.spawn(move || {
+                            let p = p;
+                            unsafe { &*p.0 }.execute()
+                        })
                     })
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
-                .collect()
-        });
-        for (r, res) in results.into_iter().enumerate() {
-            res.with_context(|| format!("{}:{bucket}, rank {r}", phase.as_str()))?;
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
+                    .collect()
+            });
+            for (r, res) in results.into_iter().enumerate() {
+                res.with_context(|| format!("{}:{bucket} call {ci}, rank {r}", phase.as_str()))?;
+            }
         }
-        let out = &ranks[0].owned[next];
+        let out = &p.acts[0][NEXT_TOKENS];
         let mut v = vec![0i32; bucket];
         let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), bucket * 4) };
         out.read(buf, 0)?;
