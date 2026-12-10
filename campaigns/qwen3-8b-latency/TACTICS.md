@@ -35,3 +35,38 @@ measurement and the lesson. Read it before proposing anything.
 - when: 2026-12-10T01:19:35+00:00, commit `b30addb`
 - lesson: Out-of-bounds indirect DMA from layer 2 on. Per-layer cache arguments alone did not fix it; the cause was the fork's per-trace block-table memo (fixed by reset_trace_state per layer). Per-layer cache arguments are kept; stacked slicing with the memo reset was not retested.
 - evidence: `scripts/probe/qwen3_mega.py`
+
+## T007 [kernel] transposed_in=True / transposed_out=True for attention_block_tkg to route weights via weight_queue -- **inconclusive**
+- when: 2026-12-10T01:57:28+00:00
+- MBU (1-layer decode, trn2 LNC1): 51.8 -> None
+- entitlement: Per-layer weights: wqkv 50.3 MB + o_proj 33.6 MB + gate+up 201.3 MB + down 100.7 MB = 386 MB. Floor at 648 GB/s: 596 us (weight-only) or 608 us including KV reads. Actual: 1053 us. MBU: ~57% (374 GB/s over wall time). Gap: 1.77x over floor, not 4.5x. transposed_in only changes attention block (84 MB of 386 MB = 22%). Per-phase: attention 258 us/92 MB/357 GB/s/55%, mlp 604 us/302 MB/500 GB/s/77%, tail 191 us/0 MB (stores+KV write). Fixing attention to 648 GB/s saves 116 us (26% of 445 us gap). Fixing MLP saves 138 us (31%). Tail 191 us (43%) is output stores, not weight-bound.
+- lesson: Profile (neuron-explorer, oob1 1-layer NEFF) confirms root cause: all 302 MB of MLP weights via input_queue; weight_queue carries only 8 KB. WQKV and o_proj are also via input_queue. MLP is surprisingly close to roof (77% MBU) despite input_queue only. Attention is worse (55% MBU). The tail (191 us after MLP ends) has no HBM reads - it is dominated by output stores and KV cache writes; this is 43% of the total gap and not addressable by transposed weight routing. Full transposed flow blocked: (1) M.mlp rejects fused_add_tensor when transposed_in=True; (2) inter-layer h must be 4D [H0, n_prgs, H1_shard, BxS] for transposed_in=True but [B,H] storage breaks layer i>=1. Next: measure MLP and tail bottlenecks separately before committing to the transposed path.
+- evidence: `oob1 Summary.parquet: total_exec_time=1053us, mbu_estimated_percent=51.8%, input_queue_bytes=302022656, weight_queue_bytes=8192`, `per-phase from Instruction_0.parquet: attention 258us/92.3MB/357GB/s, mlp 604us/302MB/500GB/s, tail 191us/0MB (stores)`
+
+## T008 [kernel] Serialize o_proj DMA with wqkv/KV via use_swdge_for_out_proj_weight_load=False -- **dropped**
+- when: 2026-12-10T02:45:18+00:00
+- lesson: use_swdge_for_out_proj_weight_load=False maps to _eng=scalar, same HWDGE path as default. Profile: SW DMA 58.7 MB (wqkv+KV) + HW DGE 33.6 MB (o_proj) still concurrent, throttle_activity_1=66.7% at 50% limit, effective 357 GB/s vs 648 GB/s roof. Nkilib comment marks scalar as the measured-optimal placement. No API flag merges both DMA streams into one channel.
+- evidence: `scripts/probe/attn_probe.py`
+
+## T009 [kernel] order_out_proj_after_v_prior_load=True to prefetch o_proj during attention compute -- **dropped**
+- when: 2026-12-10T02:45:21+00:00
+- lesson: v_prior_load is not populated in the handles dict (attention_schedule_handles init as empty {}); the option is a no-op for this code path. Even if it were populated, the kernel comment says the nkilib default placement is already measured-optimal for the mega kernel.
+- evidence: `scripts/probe/attn_probe.py`
+
+## T010 [kernel] transposed_in=True to avoid inter-layer [B,H] layout conversion -- **dropped**
+- when: 2026-12-10T02:45:24+00:00
+- lesson: Requires LNC degree >= 2 (sendrecv error at LNC1). Would also require the inter-layer hidden state to be [128,2,16,1] instead of [B,H]; the residual add and h stores between layers are another agent's scope. Blocked on both LNC and interface constraints.
+- evidence: `scripts/probe/attn_ti_sim.py`
+
+## T011 [kernel] MLP weight streaming: larger SbufManager (200-576 KiB) for more DMA buffers -- **dropped**
+- when: 2026-12-10T02:53:41+00:00
+
+## T012 [kernel] MLP weight streaming: disable column tiling for larger DMA transactions at T=1 -- **dropped**
+- when: 2026-12-10T02:53:50+00:00
+
+## T013 [kernel] decoder_layer glue: keep first residual h2 in SBUF instead of HBM roundtrip -- **dropped**
+- when: 2026-12-10T03:15:00+00:00, commit `pending`
+- step ms (36-layer layers NEFF): 42.2 -> None
+- entitlement: Tail 191 us/layer from oob1 1-layer profile. DMA chain in tail: (1) M.mlp stores h2=a+h to HBM (8KB ~1.3 us fixed cost), (2) load h2 from HBM for add (8KB ~1.3 us). Fix: compute h2 in nl.sbuf, pass as M.mlp input (no fused_add_tensor). Saves 2 serialized small-DMA fixed costs per layer: 2*1.3 us*36 = ~94 us/step theoretical.
+- lesson: Pre-computing h2 to HBM before M.mlp gives 0 us improvement. The final nl.add(mo, h2) waits for M.mlp completion regardless because M.mlp reads h2 as its input (read-after-read hazard: compiler serializes h2 load after M.mlp completes). oob1 191 us tail included 175 us of DMA_INDIRECT KV write (qwen3_mega.py probe, not production kernel). Production per-layer step_glue tail is ~17 us. NCC_EGCA111 root cause: another agent patched nkilib during attempt; after revert, device.py explicit SbufManager compiles fine.
+- evidence: `oob1 Instruction_0.parquet tail 862-878 us: DMA_DIRECT2D load h2 HBM->SBUF, TENSOR_TENSOR add mo+h2, DMA_DIRECT2D store hn, DMA_DIRECT2D load hn (next layer input)`, `NCC_EGCA111 on probe6: memory allocation failed for _mem_207_170 (compiler internal tensor)`, `step.py decoder_layer: store_fused_add_result=True -> h2=nl.ndarray(buffer=nl.sbuf) + M.mlp(fused_add_tensor=None, store_fused_add_result=False)`
