@@ -27,7 +27,7 @@ def test_campaigns_load_and_programs_verify(capsys):
 
 def test_entitle_cli_and_gap(capsys, tmp_path):
     cli.main(["entitle", str(CAMP), "--phase", "decode", "--bucket", "1", "--kv-len", "2048",
-              "--measured-us", "9000", "--json", str(tmp_path / "e.json")])
+              "--measured-us", "9000", "--json", str(tmp_path / "e.json"), "--hardware", "trn3-lnc1"])
     out = capsys.readouterr().out
     assert "floor_ideal" in out and "execution_headroom_us" in out
     d = json.loads((tmp_path / "e.json").read_text())

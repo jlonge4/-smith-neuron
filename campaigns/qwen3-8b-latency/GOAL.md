@@ -20,9 +20,9 @@ deployments on the same NeuronCores**.
 
 ## Hardware and budget
 
-* **Hardware:** a Trn3 instance (`hardware: trn3-lnc1`). sglang-neuron v0.1.0 lists Trn3 as its
-  requirement for LLMs. If the campaign host is Trn2, set `hardware: trn2-lnc2`, confirm whether
-  sglang-neuron's Trn2 support covers Qwen3-8B, and record the decision in STATUS.
+* **Hardware:** Trn2 (trn2.3xlarge), at LNC1 (`hardware: trn2-lnc1`). Changed from Trn3 by the human
+  on 2026-12-10 (STATUS, "Changes approved by the human"). Confirm that sglang-neuron's Trn2 support
+  covers Qwen3-8B before using it as a baseline.
 * **Budget:** 4 NeuronCores for the engine and for each baseline (both baselines' Qwen3-8B recipes use
   TP4). Changing the core count is a GOAL change.
 * **Time budget:** 7 days.

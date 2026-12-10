@@ -3,7 +3,7 @@
 name: qwen3-8b-latency
 model: Qwen/Qwen3-8B
 model_path: /models/Qwen3-8B          # local HF snapshot on the campaign host
-hardware: trn3-lnc1                   # usmith.hw name; trn2-lnc2 if the host is Trn2 (see GOAL.md)
+hardware: trn2-lnc1                   # usmith.hw name (GOAL.md; changed from trn3-lnc1 on 2026-12-10)
 roofs: roofs.json                     # measured roofs written in Phase 0 (overrides spec values)
 engine: engines.qwen3_8b.engine
 
