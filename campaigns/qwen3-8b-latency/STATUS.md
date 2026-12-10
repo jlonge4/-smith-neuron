@@ -57,6 +57,7 @@ device; activations pass between NEFFs in shared device buffers.
 | TP4 LNC1 prefill | production prefill NEFF, 1 layer, real layer-0 weights, 200 tokens front-padded into C=256 | next token 113665 equals NumPy top-1 on all 4 ranks; K/V rel <= 0.0050 |
 | TP8 LNC1 prefill | same check at TP8 | next token 113665 equals NumPy top-1 on all 8 ranks; K/V rel <= 0.0050 |
 | TP8 LNC1 decode | 1 layer (`layers_tp4_1L` at USMITH_TP=8), nonzero cache, positions 37 and 3000 | out rel 0.0060 and 0.0054 on all 8 ranks; K write rel <= 0.0078 |
+| TP8 LNC1 decode, batch 8 | 36 layers in the server, 8 prompts batched vs one at a time | greedy text identical for all 8; recall at 1008 and 3492 tokens |
 | TP8 LNC1 decode | 36 layers in the server | greedy text identical to TP4 ("The capital of France is" -> " Paris. The capital of Italy is Rome. ...") |
 | any | logit gate vs fp32 CPU reference | fails (TP1 v0: top-1 agreement 0.824); not run at TP4 |
 
@@ -237,3 +238,16 @@ TP8 decode and prefill layers match NumPy on every rank (Correctness checks abov
 
 Next: TP8 prefill buckets 256/1024/2048 and an ISL 1024 bench at TP8; repeat runs (3) for both configs;
 then kernel specialization (decode at 4.6x its TP8 floor; MLP first, T014).
+
+## 2026-12-10 Decode batch 8 (USMITH_DECODE_B=8, TP8 LNC1)
+
+First build gave wrong text even for one request: the decode kernels viewed prep's cos/sin [B, D/2] as
+[D/2, B, 1] with a reshape, which mixes rows for B > 1. prep now writes [D/2, B] (device output equals
+table[pos].T exactly); B=1 bytes are unchanged. After the fix: batched text equals one-at-a-time text for 8
+prompts, recall passes. Decode step 16.9 ms at batch 8 (13.8 ms at batch 1).
+`usmith bench`, OSL 512, 1 run each: c=8 ISL 1024: interactivity p90 56.0 tok/s, 445.5 output tok/s, TTFT
+p90 0.51 s; c=8 ISL 3500: 50.3 tok/s, 394.8 output tok/s, TTFT p90 1.70 s; c=1 ISL 1024: 59.0 tok/s, TTFT
+0.065 s. Not checked layer by layer against NumPy at batch 8 yet.
+
+Next for concurrency: chunked prefill (prefill pauses all decodes today), decode buckets 1..128 in one
+manifest (the mask weight is per batch size), KV pool sized from free HBM, NumPy check at batch > 1.

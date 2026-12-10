@@ -48,6 +48,18 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 | TP4, 4 cores | 54.3 tok/s | 18.4 ms | 0.106 s | 1 (304 s, 32 requests) |
 | TP1, 1 core (prefill one token per step) | 22.8 tok/s | 43.9 ms | 44.9 s | 2 |
 
+### Concurrency (TP8, LNC1, decode batch 8, OSL 512)
+
+| concurrency | ISL | interactivity p90 | output tok/s (all users) | TTFT p50 / p90 |
+|---|---|---|---|---|
+| 8 | 1024 | 56.0 tok/s | 445.5 | 0.29 / 0.51 s |
+| 8 | 3500 | 50.3 tok/s | 394.8 | 0.96 / 1.70 s |
+| 1 | 1024 | 59.0 tok/s | 58.7 | 0.065 s |
+
+Decode step at batch 8: 16.9 ms (13.8 ms at batch 1). Batched greedy text equals one-at-a-time text for 8
+prompts; recall passes at 1008 and 3492 tokens. One ~300 s run each (`bench/tp8_b8_*.jsonl`). TTFT at
+concurrency 8 includes queueing: prefills run one request at a time and pause decode (no chunked prefill yet).
+
 ### 3500 input tokens, concurrency 1
 
 | engine | config | time per output token p50 | TTFT p50 |

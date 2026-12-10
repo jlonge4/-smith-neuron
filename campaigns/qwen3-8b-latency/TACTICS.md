@@ -115,3 +115,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: 2.98 ms decode floor at TP8 (usmith entitle --tp 8)
 - lesson: Same kernels as TP4 with the TP degree from USMITH_TP: nkilib squeezes the size-1 KV head axis, so caches and block tables keep their shapes. Prefill C=3584 366.6 -> 214.7 ms; ISL 3500 TTFT p90 0.368 -> 0.216 s, interactivity p90 53.0 -> 71.9 tok/s. Decode is 4.6x its floor at TP8 (3.2x at TP4): the 8-rank all-reduces and per-rank kernel overheads do not shrink with the shard.
 - evidence: `bench/tp8_lnc1_ctx4096_isl3500_osl512.jsonl`, `1-layer decode vs NumPy at pos 37/3000: rel 0.0060/0.0054, all 8 ranks`, `1-layer prefill vs NumPy: next token equals top-1 on all 8 ranks`
+
+## T021 [serving] Decode batch 8 (USMITH_DECODE_B=8) at TP8 LNC1, with prep emitting RoPE cos/sin as [D/2, B] -- **kept**
+- when: 2026-12-10T21:46:41+00:00, commit `571ac68`
+- output tok/s, c=8 ISL 1024 OSL 512: 58.7 -> 445.5 (+658.9%)
+- entitlement: decode step 16.9 ms at batch 8 vs 13.8 ms at batch 1 (weights read once per step)
+- lesson: The decode kernels viewed prep's [B, D/2] cos/sin as [D/2, B, 1] by reshape; correct only at B=1, so the first batch-8 build produced wrong text even for a single request (pad rows mixed RoPE values into row 0). A batched-vs-alone greedy check found it; the B=1 NumPy checks could not. TTFT at c=8 is queueing-bound (p90 0.51 s at ISL 1024, 1.70 s at 3500): one prefill per step, decodes paused.
+- evidence: `bench/tp8_b8_c8_isl1024_osl512.jsonl`, `bench/tp8_b8_c8_isl3500_osl512.jsonl`, `bench/tp8_b8_c1_isl1024_osl512.jsonl`, `batch_check: 8/8 identical after fix, 0/8 before`
