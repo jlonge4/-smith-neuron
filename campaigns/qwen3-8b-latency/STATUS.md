@@ -74,7 +74,27 @@ Unverified leads (agent reports, not yet checked against the raw profile rows):
 Directions tried and dropped this round: T007 to T013 (transposed_in needs LNC2, o_proj load
 flags are no-ops, SbufManager above 200 KiB does not compile, no column tiling, h2 in SBUF).
 
-## Open directions (ranked by attributed gap)
+## Plan from here (human, 2026-12-10)
+1. **Base works first.** TP4 decode: 36 layers in one NEFF, numerics within 2e-2 relative per layer,
+   measured step time and greedy tokens matching the TP1 engine. TP4 prefill: one composed prefill layer
+   per NEFF, stacked 36 times, writing the KV cache the decode NEFF reads; measured TTFT at ISL 1024.
+2. **Then specialize every kernel to this model's TP4 shard shapes** (per rank: H=4096, 8 Q heads,
+   2 KV heads, head_dim 128, F_shard=3072, decode B=1, prefill C=1024), ranked by measured gap vs floor
+   (`usmith attribute`). Rule: methodology/KERNELS.md "When to write your own kernel".
+
+Measured so far at the TP4 shard (trn2-lnc1, one core per rank):
+| path | node | measured us | floor us | ratio | source |
+|---|---|---|---|---|---|
+| decode | whole layer (1 layer NEFF, 4 ranks) | 627.4 | ~150 + 2 all-reduces | ~4x | probe6 /dev/shm/nrt_time_tp4_1layer.txt |
+| prefill C=1024 | ln1+qkv | 286 | 190 | 1.5x | prefill agent (LNC1 raw files pending) |
+| prefill C=1024 | attention_cte | 238 | 27 | 8.7x | same |
+| prefill C=1024 | o_proj | 179 | 109 | 1.6x | same |
+| prefill C=1024 | ln2 (decode rmsnorm kernel) | 292 | 26 | 11x | same |
+| prefill C=1024 | mlp | 1114 | 1013 | 1.10x | same |
+Open on the base: TP4 decode numerics (77% relative error per layer in simulation), 36-layer TP4
+compile (duplicate DMA names with mainline attention_block_tkg).
+
+## Open directions (TP1 attribution, before the plan above)
 Gap at TP1/B=1: 42.2 ms measured vs 23.8 ms floor (`usmith entitle --hardware trn2-lnc1 --tp 1`).
 1. MLP: about 322 us/layer over its floor (1.69x), about 11.6 ms/step. Two nkilib-argument
    directions dropped (T011, T012), so KERNELS.md "When to write your own kernel" applies: next is an
