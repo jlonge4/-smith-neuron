@@ -175,5 +175,5 @@ of a pair overwrote each other. Fix: trace those calls with `shared_hbm` mapped 
 (methodology/LOOP.md "Prove small, tune, then scale").
 
 Measured on trn2.3xlarge, TP4 at LNC1 (cores 0-3), 36-layer single NEFF: greedy tokens coherent and
-identical over 4 repeats; decode step exec p50 18.3 ms (TP1: 42.2 ms; floor 5.93 ms). Prefill still runs
+identical over 4 repeats; decode step exec p50 18.3 ms, against 42.2 ms at TP1 and a 5.93 ms floor. Prefill still runs
 one token per step through the decode NEFF. Benchmark JSON not captured yet.
