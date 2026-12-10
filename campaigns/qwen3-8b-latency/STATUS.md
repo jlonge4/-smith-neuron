@@ -98,11 +98,11 @@ compile (duplicate DMA names with mainline attention_block_tkg).
 ## Open directions (TP1 attribution, before the plan above)
 Gap at TP1/B=1: 42.2 ms measured vs 23.8 ms floor (`usmith entitle --hardware trn2-lnc1 --tp 1`).
 1. MLP: about 322 us/layer over its floor (1.69x), about 11.6 ms/step. Two nkilib-argument
-   directions dropped (T011, T012), so KERNELS.md "When to write your own kernel" applies: next is an
-   engine-owned decode MLP for H=4096, F=12288, B=1, after checking the throttle lead.
+   directions dropped (T011, T012); a from-scratch TP4 MLP was dropped (T014). Next: profile nkilib's
+   MLP at the TP4 shard (445 us vs 116 us floor) and remove its losses in a vendored copy.
 2. Attention: about 115 us/layer over its floor (1.80x), about 4 ms/step. Three nkilib-argument
-   directions dropped (T008 to T010): same rule. Candidate: an engine-owned attention block that
-   prefetches wqkv[i+1] during MLP[i].
+   directions dropped (T008 to T010). Next: profile nkilib's attention block at the TP4 shard and remove
+   its losses in a vendored copy (candidate: prefetch wqkv[i+1] during MLP[i]).
 3. Prefill: one token per step today. A prefill NEFF from the vllm-neuron CTE kernels is in progress.
 4. TP4 (the campaign's layout) with in-kernel all-reduce is in progress.
 5. lm_head: blocked layout and a streaming head kernel (`kernels/head_stream.py`) simulate; device
