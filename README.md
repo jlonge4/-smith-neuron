@@ -1,98 +1,130 @@
 # µSmith for Trainium (usmith-neuron)
 
-An agentic factory for **made-to-order serving engines on AWS Trainium**, after
+A factory for **serving engines built for one model on one AWS Trainium target**, after
 [µSmith: An Agentic Factory for the Fastest Specialized LLM Serving Engines](https://arxiv.org/abs/2612.02898)
 (Ding, Su, et al., NVIDIA / University of Toronto, 2026).
 
-General-purpose engines like vllm-neuron and sglang-neuron are built from shared parts so they can
-serve many models. µSmith's bet is that coding agents can drop that generality: they can build and
-then relentlessly optimize one engine for **one model, one hardware target and one workload**, across
-every abstraction boundary. This repo ports the method to Neuron. Every decision is driven by
-**hardware entitlement**: derive how fast a step can run, measure how fast it does run, and explain the
-gap. The method follows the
+vllm-neuron and sglang-neuron are general: the same engine serves many models. µSmith instead has
+coding agents build one engine for **one model, one hardware target and one workload**, then optimize
+it across every layer of the stack. This repo applies that method to Neuron. Each decision starts from
+**hardware entitlement**: compute how fast a step could run from the bytes it must move and the work it
+must do, measure how fast it runs, and attribute the difference. The method follows the
 [Hardware Entitlement to Roofline curriculum](https://groundedai.tech/blog/hardware-entitlement-roofline-curriculum/)
 and uses the [Neuron agentic development skills](https://github.com/aws-neuron/neuron-agentic-development).
 
-First target: **Qwen/Qwen3-8B**, to beat tuned **vllm-neuron** and **sglang-neuron** deployments.
+First target: **Qwen/Qwen3-8B**, bf16, single-user decode latency, against tuned vllm-neuron and
+sglang-neuron (`campaigns/qwen3-8b-latency/GOAL.md`).
 
-## The method, mapped from the paper to Neuron
+## Status
 
-| µSmith (GPU) | here (Trainium) |
-|---|---|
-| Agentic loop: GOAL.md, STATUS.md, LOOP.md, TACTICS.md; coordinator + subagents; keep only if faster and gated | same: `campaigns/<c>/`, `methodology/LOOP.md`, `usmith tactic`, `usmith gates` |
-| Graph IR: explicit static graph of kernels; edges derived from reads/writes; completion vs programmatic (PDL) edges | `usmith/graph/ir.py`: derived data edges, plus explicit `runtime` / `schedule` edges, which map to NKI `with_schedule` dependency kinds |
-| Verifier + memory planner that never adds an edge | `graph/verify.py` (also enforces NKI's "no schedule dep across data flow" rule), `graph/memplan.py` |
-| Kernels from source (CUDA/PTX, CuTe DSL, CAKE) | NKI, compiled by the NKI compiler, which keeps the author's execution order and allocation; `methodology/KERNELS.md` |
-| One CUDA graph per step, no host sync | one NKI step kernel, so one NEFF per bucket (`usmith lower`); runtime work on per-NEFF scheduling and teardown, async NRT, device-side tokens (`methodology/RUNTIME.md`) |
-| Comm written into compute kernels | `nki.collectives` inside the step kernel, ordered with schedule edges |
-| Profiling at the level of the gain | request path (`/stats`), step (per-node times via `<node>::` instruction names), kernel (engine timeline); Neuron Explorer via the skills |
-| (implicit) | **Entitlement** at kernel, step and deployment level (`usmith entitle`): ideal floor vs as-written floor vs measured |
-| AgentX benchmark, Pareto frontier vs InferenceX | `usmith bench` (same metrics: interactivity excluding TTFT, throughput per core) and `usmith pareto` vs tuned baselines |
+Measured on one trn2.3xlarge, Qwen3-8B, TP1, batch 1, one NeuronCore at LNC1. The whole forward pass
+runs on device and is served by the Rust engine over its OpenAI-compatible API.
 
-## What works today (tested on CPU: `python -m pytest -q tests`, and `cargo test` in `rust/usmith-serve`)
+| engine version | NEFFs per token | decode step | interactivity p90 (ISL 1024 / OSL 512) | TTFT p90 |
+|---|---|---|---|---|
+| v1: all 36 layers in one NEFF | 3 | 42.2 ms | 22.8 tok/s | 44.8 s |
+| v0: one NEFF per attention / MLP | 74 | 49.6 ms | 19.9 tok/s | 51.4 s |
+| floor at the measured HBM roof (648 GB/s copy kernel) | | ~23.4 ms | | |
 
-* **Entitlement arithmetic** reproduces every worked number in the curriculum (Days 1-6, including the
-  LNC=2 per-physical-core loads).
-* **Qwen3 step programs** (prefill and decode, paged KV, TP layout) built from reference kernels. They
-  **match HuggingFace `Qwen3ForCausalLM` logits** and greedy generation, including scattered pages,
-  chunked prefill with prefix reuse, and concurrent batched requests with padding.
-* **Graph IR:** derived edges, verifier, `fuse` edits that stay equivalent, a memory planner with a
-  proof check, and critical path.
-* **Reference runtime + benchmark:** the Python engine (continuous batching with buckets, the oracle the
-  Rust engine must match), a fixed-concurrency client and Pareto comparison.
-* **Loop tooling:** the TACTICS log, gate runner and NKI step-kernel lowering (source generation).
-* **Rust serving engine** (`rust/usmith-serve`): OpenAI-compatible server, continuous batching, KV pages
-  and the step loop. On CPU it drives the reference kernels through the Python step worker and matches
-  the Python engine token for token (`tests/parity.rs`). The `nrt` executor (feature `neuron`) loads one
-  NEFF per bucket per rank with libnrt, or a staged step: an ordered list of NEFF calls that pass
-  activations in device buffers (`executor/staged.rs`).
+Greedy output is coherent ("The capital of France is" -> " Paris. The capital of Italy is Rome. ...").
+Raw results: `campaigns/qwen3-8b-latency/bench/`. Details and the ranked list of next steps:
+`campaigns/qwen3-8b-latency/STATUS.md`. Everything tried, kept or dropped: `TACTICS.md` there.
 
-**On hardware so far** (trn2.3xlarge): `usmith-serve` serves Qwen3-8B with the whole forward pass on
-device (TP1, B=1, one NeuronCore at LNC1; `engines/qwen3_8b/device.py`, nkilib kernels) as 3 NEFF
-calls per token: embedding + RoPE gathers, all 36 decoder layers in one NEFF (KV written in-kernel),
-and final norm + lm_head + argmax. The decode step is 42.2 ms against a ~23.4 ms floor from a measured
-648 GB/s HBM copy roof. Prefill runs one token per step, so TTFT at ISL 1024 is ~43 s. The logit gate
-does not pass yet. Not yet on device: the campaign's TP4 layout, a prefill kernel, generating the
-all-layers kernel from the step graph (`usmith lower`), and any benchmark against the baselines.
-Details: `campaigns/qwen3-8b-latency/STATUS.md`.
+Not done yet:
+* **Correctness gate:** the logit gate against the fp32 CPU reference does not pass (top-1 agreement
+  0.82; the gate requires identical greedy tokens for 64 steps and 99% agreement).
+* **TP4:** the campaign's budget is 4 NeuronCores; everything above uses one.
+* **Prefill:** prompts run one token per step, which is why TTFT is ~45 s.
+* **Kernel efficiency:** the step runs at ~55% of the measured HBM roof.
+* **Baselines:** vllm-neuron and sglang-neuron are not benchmarked yet, so there is no comparison.
+* **Generation from the step graph:** the device kernels are written in `engines/qwen3_8b/device.py`;
+  `usmith lower` (step graph -> one NKI step kernel) is not used on device yet.
+
+## How a decode step runs on device
+
+```
+host (Rust, usmith-serve)                       device (one NeuronCore)
+  tokens, positions, slots, block table  --->  prep    embedding gather, RoPE cos/sin gather
+  + derived: positions as f32,                  layers  36 x [rmsnorm, QKV, QK-norm, RoPE, paged GQA
+    per-KV-head block table, KV rows                     attention, KV slot write, o_proj, residual,
+                                                         rmsnorm, SwiGLU MLP, residual]
+  next token (4 bytes)                   <---  head    rmsnorm, lm_head, argmax
+```
+
+* The kernels come from the NKI Library (nkilib) in the Neuron container. The all-layers kernel uses
+  the attention block from nkilib's gpt_oss "giga kernel", which names its DMA instructions per layer
+  and writes the KV cache in-kernel. That is what lets 36 copies of the layer live in one NEFF
+  (recipe and failed attempts: `TACTICS.md`, entries 4 to 6).
+* The manifest describes a step as an ordered list of NEFF calls. Each call binds NEFF tensor names to
+  resident tensors (weights, KV cache), step inputs, or activations that stay in device memory between
+  calls (`rust/usmith-serve/src/executor/staged.rs`). Weights and the KV cache are loaded once and stay
+  on device; per step the host writes a few small inputs and reads back the next token.
 
 ## Quickstart
 
+CPU only (no Trainium needed):
+
 ```bash
 pip install -e ".[test,hf]"
-python -m pytest -q tests                                   # factory tests (CPU)
+python -m pytest -q tests                                   # factory tests
 usmith programs campaigns/qwen3-8b-latency                  # verify every bucket program
 usmith entitle  campaigns/qwen3-8b-latency --phase decode --bucket 1 --kv-len 2048
 
-# Serving engine (Rust). On CPU it runs the reference kernels through the Python step worker.
-(cd rust/usmith-serve && USMITH_PYTHON=$(which python) cargo test -- --include-ignored)   # unit, server, parity
+# Rust engine on CPU: reference kernels through the Python step worker (toy model)
+(cd rust/usmith-serve && USMITH_PYTHON=$(which python) cargo test -- --include-ignored)
 (cd rust/usmith-serve && cargo run --release -- --repo ../.. --campaign campaigns/qwen3-8b-latency --toy --port 8000) &
-usmith bench --url http://127.0.0.1:8000 --label toy --cores 1 --concurrency 1 2 --isl 64 --osl 16 --vocab 512 --duration 10
-# Neuron host: usmith lower + compile one NEFF per bucket, then
-#   usmith export campaigns/qwen3-8b-latency --model-path /models/Qwen3-8B -o build/
-#   cargo run --release --features neuron -- --executor nrt --manifest build/manifest.json
+usmith bench --url http://127.0.0.1:8000 --label toy --cores 1 --concurrency 1 --isl 64 --osl 16 --vocab 512 --duration 10
 ```
 
-On a Trainium host, start a campaign with Claude Code at the repo root:
-"Run campaign qwen3-8b-latency". `CLAUDE.md` and the campaign's `GOAL.md` take it from there.
+On a trn2 host with the Neuron SDK container (NKI 0.8, nkilib, libnrt):
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=1
+# compile prep / layers / head and export weights + manifest (~16 GB; put it on local disk or /dev/shm)
+python -m engines.qwen3_8b.device build --model-path /path/to/Qwen3-8B -o /dev/shm/qwen3
+(cd rust/usmith-serve && cargo build --release --features neuron)
+NEURON_RT_VISIBLE_CORES=0 rust/usmith-serve/target/release/usmith-serve \
+    --executor nrt --manifest /dev/shm/qwen3/manifest.json --port 8000
+curl -s 127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
+    -d '{"prompt": "The capital of France is", "max_tokens": 24, "temperature": 0}'
+usmith bench --url http://127.0.0.1:8000 --label usmith --cores 1 --concurrency 1 --isl 1024 --osl 512 --duration 300
+python scripts/logit_gate.py --campaign campaigns/qwen3-8b-latency --url http://127.0.0.1:8000
+```
+
+The server binds 127.0.0.1 only and has no authentication. To reach it from another machine, use an
+SSH tunnel: `ssh -L 8000:127.0.0.1:8000 <host>`.
+
+To run a campaign with Claude Code, start it at the repo root on a Trainium host:
+"Run campaign qwen3-8b-latency". `CLAUDE.md` and the campaign's `GOAL.md` define the loop and the
+success criteria.
+
+## The method, mapped from the paper to Neuron
+
+| µSmith (GPU) | here (Trainium) | state |
+|---|---|---|
+| Agent loop: GOAL, STATUS, LOOP, TACTICS; keep a change only if faster and every gate passes | `campaigns/<c>/`, `methodology/LOOP.md`, `usmith tactic`, `usmith gates` | in use |
+| Entitlement (implicit in the paper) | `usmith entitle`: ideal floor vs as-written floor vs measured, per kernel, step, deployment | in use |
+| Static graph IR, verifier, memory planner | `usmith/graph/`: derived data edges, explicit schedule edges (NKI `with_schedule`), verifier, planner | CPU only |
+| Kernels written from source | NKI kernels; on device today, nkilib kernels composed in `engines/qwen3_8b/kernels/step.py` | in use |
+| One CUDA graph per step | one NEFF per step; today 3 NEFFs per token (prep, all layers, head) | partly |
+| Communication inside compute kernels | in-kernel collectives for TP | not yet |
+| Benchmark and Pareto frontier vs tuned baselines | `usmith bench`, `usmith pareto` | engine only, no baselines yet |
 
 ## Layout
 
 ```
-usmith/            the factory (shared by every engine)
-  hw.py            roofs: spec vs measured, per logical core, LNC-scoped
-  roofline.py      W, Q tables, T_best/T_worst, gap report (the curriculum)
-  entitle.py       step-level entitlement + structure/execution gap split
-  graph/           IR, verifier, memory planner, NKI step-kernel lowering
-  kernels/         registry + NumPy reference kernels (the correctness oracle)
-  models/qwen3.py  v0 step programs + HF weight mapping
-  runtime/         CPU reference executor, reference engine (scheduler, pages), stepworker (CPU steps
-                   for Rust), export (manifest + per-rank weights for Rust)
-rust/usmith-serve/ the serving engine: server, scheduler, KV pages, step loop; executors pyref and nrt
-  bench/           benchmark client, Pareto comparison
-  loop/            TACTICS log, gates
-engines/qwen3_8b/  the made-to-order engine; the agents own it
-campaigns/         qwen3-8b-latency (first), qwen3-8b-frontier
-methodology/       LOOP, ENTITLEMENT, KERNELS, RUNTIME, SKILLS
-scripts/           baselines (vllm-neuron, sglang-neuron), GSM8K and logit gates, skill install
+usmith/              the factory, shared by every engine
+  hw.py, roofline.py, entitle.py   roofs, W/Q tables, entitlement and gap reports
+  graph/             step-graph IR, verifier, memory planner, NKI lowering
+  kernels/           kernel registry and NumPy reference kernels (the correctness oracle)
+  models/qwen3.py    reference step programs, HF weight mapping, safetensors reader
+  runtime/           CPU reference engine, step worker for the Rust engine, export (manifests, weights)
+  bench/, loop/      benchmark client and Pareto comparison; TACTICS log and gates
+rust/usmith-serve/   the serving engine: HTTP server, scheduler, KV pages, step loop
+  src/executor/      pyref (CPU reference via Python), nrt (libnrt on NeuronCores), staged (step plans)
+  examples/          device probes: single NEFF runner, TP all-reduce probe
+engines/qwen3_8b/    the Qwen3-8B engine (agents own it): device.py builds and exports the device step
+campaigns/           qwen3-8b-latency (active), qwen3-8b-frontier
+methodology/         LOOP, ENTITLEMENT, KERNELS, RUNTIME, SKILLS
+scripts/             logit and GSM8K gates, baseline launchers, device probes (scripts/probe)
 ```

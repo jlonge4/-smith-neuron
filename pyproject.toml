@@ -12,7 +12,7 @@ dependencies = ["numpy>=1.26", "pyyaml>=6", "aiohttp>=3.9"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "torch>=2.4", "transformers>=4.51"]
-hf = ["safetensors>=0.4", "transformers>=4.51"]
+hf = ["safetensors>=0.4", "transformers>=4.51", "ml_dtypes>=0.4", "tokenizers>=0.20"]
 plot = ["matplotlib>=3.8"]
 gates = ["datasets>=2.19"]
 
