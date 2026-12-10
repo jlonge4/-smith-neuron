@@ -129,3 +129,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: head reads 155 MB per rank instead of 1245 MB: 0.36 ms at 435 GB/s (was 2.86 ms floor for the replicated head)
 - lesson: Profile bounds (neuron-nki-profile-querying, DGE capture) put the replicated head at 4.43 ms DMA-bound, 1245 MB per rank. head_tp NEFF 1045 us median vs 4583 us; predicted about 0.5 ms, the rest matches the fixed launch and collective cost seen on the 1-layer NEFF (683 us timed vs 290 us profiled). Same tokens as the old head and NumPy on 5 random inputs x 8 ranks; logit gate unchanged (forced 0.9922, free 3/4). The full lm_head stays resident for prefill. Next gap: per-layer DMA idle 87 us and the first all-reduce (44.7 us vs 11.2 us for the second at the same 8 KB).
 - evidence: `bench/tp8_headtp_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 96.17, TTFT p90 0.215 s`, `bench/tp8_headtp_lnc1_ctx4096_isl3500_stats.json: decode exec p50 10296 us over 28880 steps`, `recall at 2007/3006/3492 tokens: PELICAN`
+
+## T023 [kernel] TP8 layer SBUF layout: give attention its own SBUF range (split, auto, top, above) so MLP weight loads can overlap attention and the all-reduce -- **dropped**
+- when: 2026-12-10T23:31:09+00:00, commit `f2c9ae9`
+- 1-layer TP8 device time us: 281.0 -> 291.0 (+3.6%)
+- entitlement: 87 us DMA idle per layer (profile bounds)
+- lesson: nkilib mlp_tkg requires a manual SBM with 200 KiB free, so split and auto fail its assert; attention above 200 KiB fails 'Not enough SBUF space for qkv projection weight'. Attention compiler-placed 315.2 us, top 48 KiB 305.9, top 96 KiB 291.0, all slower than shared 281.0; all match NumPy (rel 0.0054). SBUF aliasing is not what keeps DMA idle; the profile shows nothing runs during the first all-reduce.
+- evidence: `sbx.sh: device total_time from summary-json, nrt_time_tp 20 runs, l1_check rank0/rank4`

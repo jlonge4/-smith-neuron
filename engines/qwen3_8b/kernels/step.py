@@ -96,6 +96,10 @@ from engines.qwen3_8b.device import (
 def prep(tokens, positions, embed, cos_table, sin_table):
     """Embedding rows [B, H] and RoPE cos/sin for each row's position, transposed to [D/2, B]: the layers
     view them as [D/2, B, 1] (attention_block_tkg's layout), which a plain reshape of [B, D/2] is not for B > 1."""
+    return prep_body(tokens, positions, embed, cos_table, sin_table)
+
+
+def prep_body(tokens, positions, embed, cos_table, sin_table):
     out = [gather(embed, 0, tokens)]
     for table in (cos_table, sin_table):
         rows = gather(table, 0, positions)  # [B, D/2]
@@ -173,8 +177,11 @@ def head_tp(x, norm, lm_head_shard, vocab_base):
     """Vocab-sharded head. Each rank scores only its V/TP columns of lm_head (155 MB at TP8 instead of
     the full 1.24 GB), then the ranks all-gather (max, global index) and every rank picks the global
     argmax, lowest index on ties. vocab_base is [B, 1] float32 filled with rank * V/TP."""
+    return head_tp_body(x, norm, lm_head_shard, vocab_base, ncc.ReplicaGroup([list(range(TP4))]))
+
+
+def head_tp_body(x, norm, lm_head_shard, vocab_base, group):
     vr, tp = lm_head_shard.shape[1], TP4
-    group = ncc.ReplicaGroup([list(range(tp))])
     xp = nl.ndarray((B, H), dtype=x.dtype, buffer=nl.hbm, name="head_x")
     nl.store(xp, value=nl.load(x.reshape((B, H))))
     with _private_shared_hbm():
