@@ -51,12 +51,16 @@ usmith export    campaigns/<c> --model-path <hf-model-dir> -o build/     # manif
 usmith bench     --url ... --label usmith --cores 4 --concurrency 1 --isl 1024 --osl 512
 usmith pareto    results.jsonl --engine usmith --baselines vllm-neuron sglang-neuron
 usmith gates     campaigns/<c> [--milestone] [--review-passed yes --review-notes "..."]
+usmith brief     campaigns/<c> --direction ... --class kernel --nodes ... --base <sha> --host ... --cores ... --port ... --owns ...
+usmith lease     acquire|check|release|show --cores <pair> --port <p> --owner <name>   # on the device host
+usmith audit     campaigns/<c> --config <hw>:<tp>     # before saying the record is captured: TACTICS ids, floors, unmerged work
 usmith tactic    add campaigns/<c> --direction ... --category kernel|between|deployment|serving --outcome kept|dropped ...
 python -m pytest -q tests                              # factory tests (CPU)
 ```
 
 ## Never
 * Claim a win without the benchmark JSON and all gates passing.
+* Say the record is pushed and captured while `usmith audit` reports a failure or unmerged work.
 * Compare against an untuned baseline.
 * Leave a direction out of TACTICS because it failed. Failed directions are the most useful entries.
 * Trust a measured point that beats its entitlement. Fix the roof or the Q table first.

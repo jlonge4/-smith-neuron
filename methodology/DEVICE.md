@@ -57,7 +57,10 @@ Facts from putting all decoder layers of a model in one NEFF with nkilib's trans
 * Never modify site-packages or a clone that other agents copy from. Vendor any patched module
   into your own working copy.
 * Each agent gets named NeuronCores (`NEURON_RT_VISIBLE_CORES`) and its own server port. Cores
-  share HBM in pairs (above), so give an agent both cores of a pair or neither.
+  share HBM in pairs (above), so give an agent both cores of a pair or neither. On the host, the agent
+  runs `usmith lease acquire --cores <pair> --port <p> --owner <name>` before its first device run and
+  `usmith lease check --owner <name>` before each one; a lease on one core reserves its pair neighbour.
+  `usmith lease release` when done.
 * `pkill -f` / `pgrep -f` match the shell command that runs them. Use a bracket pattern
   (`"manifest[.]json"`) so the command does not match itself.
 * Large files (weights, NEFF directories, logs over a few MB) go on local disk or `/dev/shm`, not in a

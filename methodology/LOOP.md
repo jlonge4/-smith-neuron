@@ -33,6 +33,7 @@ and this file, then continue from STATUS.
   * a **predicted** new step time computed from W/Q and the attribution;
   * how it will be measured, and which gates it risks.
 * Prefer directions that remove the largest attributed gap. Prefer reuse of past wins (TACTICS).
+* Generate each brief with `usmith brief` (methodology/BRIEF.md).
 * Before proposing another argument or flag change to a library kernel, check KERNELS.md "When to write
   your own kernel". If it applies to the node, the direction is an engine-owned kernel.
 

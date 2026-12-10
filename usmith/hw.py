@@ -110,6 +110,9 @@ TRN2_LNC1 = Hardware(
         "fp32": Roof(20e12, "spec", "documented"),
     },
     hbm_bw=Roof(375e9, "spec", "3 TB/s per device / 8 physical cores (weakest number; measure)"),
+    # No collective latency here: measure it on the host and put it in roofs.json
+    # ("collective_latency"). Until then entitle warns that collective floors are bandwidth only.
+    link_bw=Roof(0.64e12, "spec", "trn2-lnc2 within-node link 1.28 TB/s per LNC2 rank / 2 physical cores"),
 )
 
 # Trainium2, LNC=2 (default). Profiler metadata from a trn2 host (as used by

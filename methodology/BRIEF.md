@@ -1,8 +1,12 @@
 # Subagent brief (LOOP.md step 4)
 
-The coordinator fills this in for every direction. A subagent knows only its brief. Paste the
-measured numbers from `usmith entitle` / `usmith attribute` output. Never paste numbers worked out
-by hand: wrong hand math sent agents in the wrong direction (2026-12-10).
+The coordinator fills this in for every direction. A subagent knows only its brief. Generate the
+header with `usmith brief <c> --direction ... --class ... --nodes ... --base <sha> --host ... --cores ...
+--port ... --owns ... [--attribution attr.json] [--hardware <host hw>]`. It takes the target TP, shapes
+and floors from campaign.yaml and `entitle`. Measuring at another TP needs `--tp N --override-reason`,
+and the brief then prints both configs; the kernel is still written for the target shard. Never paste
+numbers worked out by hand: hand math and a TP1 brief for a TP4 campaign both sent agents the wrong
+way (2026-12-10).
 
 ```
 DIRECTION: <one line>. Class: kernel | between | deployment | serving.

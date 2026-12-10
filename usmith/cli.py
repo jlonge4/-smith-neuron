@@ -5,6 +5,9 @@
   usmith lower    CAMPAIGN --phase decode --bucket 1 -o step_decode_b1.py
   usmith export   CAMPAIGN [--toy | --model-path DIR] -o build/ [--neff-dir build/]   (serving: rust/usmith-serve)
   usmith tactic   add|search ...                 the optimization log
+  usmith brief    CAMPAIGN --direction ... --nodes ...   subagent brief header from campaign.yaml + entitle
+  usmith lease    acquire|check|release|show     NeuronCore/port leases on a shared host
+  usmith audit    CAMPAIGN [--config hw:tp]      TACTICS ids, floors in docs vs factory, unmerged work
   usmith gates    CAMPAIGN [--milestone]         correctness gates
   usmith bench    ...                            fixed-concurrency benchmark (any OpenAI server)
   usmith pareto   results.jsonl ... --engine usmith --baselines vllm-neuron sglang-neuron
@@ -99,9 +102,10 @@ def cmd_export(a):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("tactic", "gates", "bench", "pareto"):
+    if argv and argv[0] in ("tactic", "gates", "bench", "pareto", "brief", "lease", "audit"):
         mod = {"tactic": "usmith.loop.tactics", "gates": "usmith.loop.gates", "bench": "usmith.bench.client",
-               "pareto": "usmith.bench.pareto"}[argv[0]]
+               "pareto": "usmith.bench.pareto", "brief": "usmith.loop.brief", "lease": "usmith.loop.lease",
+               "audit": "usmith.loop.audit"}[argv[0]]
         import importlib
         return importlib.import_module(mod).main(argv[1:])
     ap = argparse.ArgumentParser(prog="usmith", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

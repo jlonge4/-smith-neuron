@@ -54,6 +54,7 @@ class Entitlement:
     q_mandatory: float = 0.0
     t_collectives: float = 0.0
     roof_sources: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
 
     def by_kernel(self) -> dict:
         out: dict[str, float] = {}
@@ -73,6 +74,7 @@ class Entitlement:
             "W_total_flops": self.w_total,
             "Q_mandatory_bytes": self.q_mandatory,
             "t_collectives_us": self.t_collectives * 1e6,
+            "warnings": self.warnings,
             "by_kernel_us": {k: v * 1e6 for k, v in self.by_kernel().items()},
             "nodes": [
                 {"node": n.node, "kernel": n.kernel, "t_best_us": n.t_best * 1e6, "bound": n.bound,
@@ -91,6 +93,7 @@ class Entitlement:
             f"  structure headroom {(self.floor_as_written-self.floor_ideal)*1e6:9.1f} us   (fix Q: fuse / keep resident)",
             "  by kernel (sum of node floors):",
         ]
+        lines[1:1] = [f"  WARNING: {w}" for w in self.warnings]
         for k, v in list(self.by_kernel().items())[:top]:
             lines.append(f"    {k:16s} {v*1e6:10.1f} us  {100*v/max(self.floor_as_written,1e-12):5.1f}%")
         return "\n".join(lines)
@@ -125,6 +128,10 @@ def entitle(prog: Program, hw: Hardware, ctx: dict | None = None) -> Entitlement
         times[n.name] = tb
         if c.engine == "cc":
             ent.t_collectives += tb
+            if c.latency_key not in hw.collective_latency:
+                w = f"no measured {c.latency_key} latency on {hw.name}: collective floors are link bandwidth only"
+                if w not in ent.warnings:
+                    ent.warnings.append(w)
         else:
             if c.engine == "te":
                 ent.w_total += c.flops
