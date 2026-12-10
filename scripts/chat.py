@@ -9,6 +9,7 @@ would pass the context, the oldest turns are dropped. Commands: /reset clears th
 
 import argparse
 import json
+import os
 import select
 import sys
 import time
@@ -16,14 +17,20 @@ import urllib.request
 
 
 def read_message():
-    """One message: the first line plus any lines that arrive right after it (a paste)."""
-    lines = [input("\nyou> ")]
-    while select.select([sys.stdin], [], [], 0.05)[0]:
-        line = sys.stdin.readline()
-        if not line:
+    """One message: everything typed or pasted until input pauses for 50 ms. Reads the raw file descriptor
+    because Python's buffered stdin would hide the rest of a paste from select."""
+    print("\nyou> ", end="", flush=True)
+    fd, buf = sys.stdin.fileno(), b""
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            if not buf:
+                raise EOFError
             break
-        lines.append(line.rstrip("\n"))
-    return "\n".join(lines).strip()
+        buf += chunk
+        if buf.endswith(b"\n") and not select.select([fd], [], [], 0.05)[0]:
+            break
+    return buf.decode(errors="replace").strip()
 
 
 def counter(path):
