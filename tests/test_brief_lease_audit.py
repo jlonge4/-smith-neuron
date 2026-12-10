@@ -91,3 +91,14 @@ def test_audit_campaign_floors_consistent():
     floors = audit.factory_floors_ms(CAMP, [("trn2-lnc1", 1), ("trn2-lnc1", 4)])
     docs = [ROOT / "README.md", CAMP / "STATUS.md", *ROOT.glob("engines/*/NOTES.md")]
     assert audit.check_floors(docs, floors) == []
+
+
+def test_lease_memory_budget(tmp_path, monkeypatch):
+    f = tmp_path / "leases.json"
+    monkeypatch.setenv("USMITH_MEM_CAP_GB", "100")
+    lease.acquire("export", "", mem_gb=50, path=f, shm_gb=20)
+    with pytest.raises(RuntimeError, match="memory"):
+        lease.acquire("build", "", mem_gb=40, path=f, shm_gb=20)  # 50 + 20 + 40 > 100
+    lease.acquire("build", "", mem_gb=25, path=f, shm_gb=20)
+    lease.release("export", path=f)
+    lease.acquire("build2", "", mem_gb=40, path=f, shm_gb=20)

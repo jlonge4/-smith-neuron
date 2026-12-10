@@ -63,6 +63,12 @@ Facts from putting all decoder layers of a model in one NEFF with nkilib's trans
   `usmith lease release` when done.
 * `pkill -f` / `pgrep -f` match the shell command that runs them. Use a bracket pattern
   (`"manifest[.]json"`) so the command does not match itself.
+* `/dev/shm` is RAM. It counts toward the host's memory cap together with every process, and going
+  over the cap kills the whole host and its `/dev/shm` (a trn2.3xlarge desktop has a 117.9 GiB cap;
+  two hosts were lost this way: a 16 GB model plus engine directories in `/dev/shm` while a weight
+  export (~45-50 GB RSS) and a second build ran at once). Run one weight export or engine build at a
+  time, and lease its memory first: `usmith lease acquire --owner <name> --cores "" --mem-gb <peak>`.
+  Delete NEFF and engine directories you no longer need.
 * Large files (weights, NEFF directories, logs over a few MB) go on local disk or `/dev/shm`, not in a
   home directory that syncs to object storage. `/dev/shm` is lost when the host goes away, so commit
   code and copy small results off the host as you go.

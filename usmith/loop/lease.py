@@ -5,7 +5,12 @@ A lease file (default ``/dev/shm/usmith_leases.json``) maps an owner to cores, a
 call ``check`` with the cores they are about to use (``NEURON_RT_VISIBLE_CORES``) before touching
 the device. Cores share HBM in pairs, so a lease on one core of a pair also reserves its neighbour.
 
-  usmith lease acquire --cores 2-3 --port 8050 --owner own-mlp [--hours 12]
+Host memory: ``/dev/shm`` is RAM and counts toward the host's memory cap with every process. Going
+over the cap kills the whole host (``MemoryCapExceeded``). A lease with ``mem_gb`` (the peak RSS of
+the job: a weight export, a build) is refused when the leased total plus the current ``/dev/shm``
+usage would pass ``USMITH_MEM_CAP_GB`` (default 100, under a trn2.3xlarge's 117.9 GiB cap).
+
+  usmith lease acquire --cores 2-3 --port 8050 --owner own-mlp [--hours 12] [--mem-gb 50]
   usmith lease check   --cores 2-3 --owner own-mlp
   usmith lease release --owner own-mlp
   usmith lease show
@@ -22,6 +27,18 @@ import time
 from pathlib import Path
 
 DEFAULT = os.environ.get("USMITH_LEASES", "/dev/shm/usmith_leases.json")
+
+
+def mem_cap_gb() -> float:
+    return float(os.environ.get("USMITH_MEM_CAP_GB", "100"))
+
+
+def shm_used_gb(path: str = "/dev/shm") -> float:
+    import shutil
+    try:
+        return shutil.disk_usage(path).used / 2**30
+    except OSError:
+        return 0.0
 
 
 def parse_cores(spec: str) -> set:
@@ -70,13 +87,19 @@ def conflicts(data: dict, owner: str, cores: set, port: int | None = None) -> li
     return out
 
 
-def acquire(owner: str, cores: str, port: int | None = None, hours: float = 12.0, path: str | Path = DEFAULT) -> dict:
+def acquire(owner: str, cores: str, port: int | None = None, hours: float = 12.0, path: str | Path = DEFAULT,
+            mem_gb: float = 0.0, shm_gb: float | None = None) -> dict:
     cs = parse_cores(cores)
     with _locked(Path(path)) as data:
         bad = conflicts(data, owner, cs, port)
+        others = sum(v.get("mem_gb", 0.0) for o, v in data.items() if o != owner)
+        shm = shm_used_gb() if shm_gb is None else shm_gb
+        if mem_gb and others + shm + mem_gb > mem_cap_gb():
+            bad.append(f"memory: {mem_gb:.0f} GB + leased {others:.0f} GB + /dev/shm {shm:.0f} GB "
+                       f"> cap {mem_cap_gb():.0f} GB")
         if bad:
             raise RuntimeError("lease refused: " + "; ".join(bad))
-        data[owner] = {"cores": sorted(cs), "port": port, "expires": time.time() + hours * 3600}
+        data[owner] = {"cores": sorted(cs), "port": port, "mem_gb": mem_gb, "expires": time.time() + hours * 3600}
         return dict(data[owner])
 
 
@@ -110,11 +133,12 @@ def main(argv=None):
     ap.add_argument("--cores", default=os.environ.get("NEURON_RT_VISIBLE_CORES", ""))
     ap.add_argument("--port", type=int)
     ap.add_argument("--hours", type=float, default=12.0)
+    ap.add_argument("--mem-gb", type=float, default=0.0, help="peak host RAM of the job (export, build)")
     ap.add_argument("--file", default=DEFAULT)
     a = ap.parse_args(argv)
     try:
         if a.action == "acquire":
-            print(json.dumps(acquire(a.owner, a.cores, a.port, a.hours, a.file)))
+            print(json.dumps(acquire(a.owner, a.cores, a.port, a.hours, a.file, a.mem_gb)))
         elif a.action == "check":
             check(a.owner, a.cores, a.file)
             print("ok")
