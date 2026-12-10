@@ -428,8 +428,8 @@ def build_tp4(model_path, out, reuse_neffs=False):
         tokenizer=str(Path(model_path) / "tokenizer.json"),
         tp=TP4, extra_rank_weights=weights_by_rank[1:],
     )
-    n = len(m["programs"]["decode:1"]["calls"])
-    print(f"wrote {out}/manifest.json (tp4): {len(m['resident'])} resident tensors, {n} calls per step")
+    n = len(m["programs"][f"decode:{B}"]["calls"])
+    print(f"wrote {out}/manifest.json (tp{TP4}, B={B}): {len(m['resident'])} resident tensors, {n} calls per step")
 
 
 def calls_split_tp4():
