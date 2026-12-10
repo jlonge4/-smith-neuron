@@ -24,7 +24,7 @@ runs on device and is served by the Rust engine over its OpenAI-compatible API.
 |---|---|---|---|---|
 | v1: all 36 layers in one NEFF | 3 | 42.2 ms | 22.8 tok/s | 44.8 s |
 | v0: one NEFF per attention / MLP | 74 | 49.6 ms | 19.9 tok/s | 51.4 s |
-| floor at the measured HBM roof (648 GB/s copy kernel) | | ~23.4 ms | | |
+| floor at the measured HBM roof (648 GB/s copy kernel, `usmith entitle`) | | 23.8 ms | | |
 
 Greedy output is coherent ("The capital of France is" -> " Paris. The capital of Italy is Rome. ...").
 Raw results: `campaigns/qwen3-8b-latency/bench/`. Details and the ranked list of next steps:

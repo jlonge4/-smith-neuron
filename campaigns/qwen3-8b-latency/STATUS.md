@@ -3,8 +3,8 @@
 The coordinator keeps this file current. It rereads it after every context compaction.
 
 ## Phase
-Phase 0: in progress. v0 serves the whole model on device through `usmith-serve` (trn2.3xlarge,
-2026-12-09), at TP1 on one core, not yet the campaign's TP4 configuration.
+Phase 0: in progress. v1 serves the whole model on device through `usmith-serve` (trn2.3xlarge,
+2026-12-10), at TP1 on one core, not yet the campaign's TP4 configuration.
 
 ## On device (TP1, B=1, LNC1, one NeuronCore, trn2.3xlarge)
 `python -m engines.qwen3_8b.device build --model-path <HF snapshot> -o <dir> [--mode mega|split]`
@@ -28,8 +28,9 @@ device; activations pass between NEFFs in shared device buffers.
   -> head. Decode step p50 49.6 ms. Benchmark (`bench/v0_device_tp1*.json*`): interactivity p90
   19.92 tok/s (19.92, 20.05, 19.90), TTFT p90 51.4 s.
 * Prefill runs one token per step (no prefill kernel yet), so TTFT at ISL 1024 is ~43-51 s.
-* Measured HBM roof (`scripts/probe/hbm_roof.py`, copy kernel): 648 GB/s at LNC1. Weight floor
-  (13.89 GB layers + 1.24 GB lm_head) ~23.4 ms; v1 runs at ~55% of the measured roof.
+* Measured HBM roof (`scripts/probe/hbm_roof.py`, copy kernel): 648 GB/s at LNC1. Decode floor
+  23.8 ms (`usmith entitle ... --hardware trn2-lnc1 --tp 1`: 15.44 GB mandatory reads at 648 GB/s);
+  v1 runs at 56% of it.
 * Logit gate (`scripts/logit_gate.py`, v0 engine): FAILED, exact greedy match false, top-1 agreement
   0.824. Rerun with per-prompt divergence report in progress (`--ref-cache`).
 * Not comparable to the campaign goal yet: 1 core at TP1, and the baselines are not measured.
@@ -38,8 +39,8 @@ device; activations pass between NEFFs in shared device buffers.
 | version | commit | decode step (us) | ideal floor (us) | interactivity p90 (tok/s) | TTFT p90 (s) |
 |---|---|---|---|---|---|
 | v0 (reference program) | - | - | 6576 (spec roofs, trn3, kv 2048) | - | - |
-| v0 split, TP1 1 core (not the TP4 config) | 2026-12-09 | 49600 | ~23400 (measured roof, LNC1) | 19.92 (median of 3; 19.92, 20.05, 19.90) | 51.4 (prefill one token per step) |
-| v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | ~23400 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
+| v0 split, TP1 1 core (not the TP4 config) | 2026-12-09 | 49600 | 23826 (measured roof, LNC1) | 19.92 (median of 3; 19.92, 20.05, 19.90) | 51.4 (prefill one token per step) |
+| v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 
 ## Baselines (tuned)
 | engine | config | interactivity p90 | TTFT p90 | notes |
@@ -48,11 +49,13 @@ device; activations pass between NEFFs in shared device buffers.
 | sglang-neuron | - | - | - | |
 
 ## Plan
-- [ ] Phase 0.1 install the skills
-- [ ] Phase 0.2 measure roofs -> roofs.json, re-entitle
-- [ ] Phase 0.3 baselines: bring up, tune, benchmark, profile, attribute
-- [ ] Phase 0.4 v0 NKI kernels + lowering validated + Rust `nrt` executor on device + gates
-- [ ] Phase 0.5 v0 benchmark + ranked directions
+- [x] Phase 0.1 install the skills (`scripts/install_skills.sh`)
+- [x] Phase 0.2 measure roofs -> roofs.json, re-entitle. HBM measured (648 GB/s); TE peaks are still spec.
+- [ ] Phase 0.3 baselines: bring up, tune, benchmark, profile, attribute. Not started.
+- [ ] Phase 0.4 v0 NKI kernels + lowering validated + Rust `nrt` executor on device + gates. Kernels and
+  the executor run on device. Open: the kernels come from `engines/qwen3_8b/device.py`, not
+  `usmith lower`, and the logit gate fails.
+- [x] Phase 0.5 v0 benchmark + ranked directions (`bench/v1_mega_tp1.jsonl`, "Open directions" below)
 
 ## One-layer decode profile (v1 mega kernel, 1 layer, LNC1)
 Source: production `device.py` build at 1 layer, neuron-explorer profile, see `engines/qwen3_8b/NOTES.md`.
@@ -73,9 +76,12 @@ flags are no-ops, SbufManager above 200 KiB does not compile, no column tiling, 
 
 ## Open directions (ranked by attributed gap)
 Gap at TP1/B=1: 42.2 ms measured vs 23.8 ms floor (`usmith entitle --hardware trn2-lnc1 --tp 1`).
-1. MLP: about 322 us/layer over its floor, about 11.6 ms/step. Verify the throttle lead first.
-2. Attention: about 115 us/layer over its floor, about 4 ms/step. Candidate: prefetch wqkv[i+1]
-   during MLP[i] across the layer boundary.
+1. MLP: about 322 us/layer over its floor (1.69x), about 11.6 ms/step. Two nkilib-argument
+   directions dropped (T011, T012), so KERNELS.md "When to write your own kernel" applies: next is an
+   engine-owned decode MLP for H=4096, F=12288, B=1, after checking the throttle lead.
+2. Attention: about 115 us/layer over its floor (1.80x), about 4 ms/step. Three nkilib-argument
+   directions dropped (T008 to T010): same rule. Candidate: an engine-owned attention block that
+   prefetches wqkv[i+1] during MLP[i].
 3. Prefill: one token per step today. A prefill NEFF from the vllm-neuron CTE kernels is in progress.
 4. TP4 (the campaign's layout) with in-kernel all-reduce is in progress.
 5. lm_head: blocked layout and a streaming head kernel (`kernels/head_stream.py`) simulate; device
