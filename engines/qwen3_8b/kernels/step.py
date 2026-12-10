@@ -1,5 +1,6 @@
 """The Qwen3-8B device step kernels (see engines/qwen3_8b/device.py). Neuron host only: imports nki."""
 
+import os
 from contextlib import contextmanager
 
 import nki
@@ -249,6 +250,23 @@ def decoder_layer(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
     return hn
 
 
+# SBUF layout of the TP layer (USMITH_SBUF_MODE, read at import so compile subprocesses inherit it):
+#   shared: attention and MLP managers both span [0, SBUF_KIB), so MLP weight loads wait for attention's SBUF
+#   split:  attention [0, USMITH_SBUF_ATTN_KIB), MLP the rest; the two never alias, so loads can overlap
+#   auto:   both managers let the compiler place every buffer
+SBUF_MODE = os.environ.get("USMITH_SBUF_MODE", "shared")
+SBUF_ATTN_KIB = int(os.environ.get("USMITH_SBUF_ATTN_KIB", "72"))
+
+
+def _layer_sbms():
+    top = SBUF_KIB * 1024
+    if SBUF_MODE == "split":
+        return SbufManager(0, SBUF_ATTN_KIB * 1024), SbufManager(SBUF_ATTN_KIB * 1024, top)
+    if SBUF_MODE == "auto":
+        return SbufManager(0, top, use_auto_alloc=True), SbufManager(0, top, use_auto_alloc=True)
+    return SbufManager(0, top), SbufManager(0, top)
+
+
 def _tp_all_reduce(x_local, replica_group, name):
     """Reduce x_local (private HBM) across TP ranks; return sum in private HBM.
 
@@ -292,7 +310,7 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
     set_dma_name_scope(f"L{i}_")
     hp = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"hp_L{i}")  # private copy (see above)
     nl.store(hp, value=nl.load(h.reshape((B, H))))
-    sbm = SbufManager(0, SBUF_KIB * 1024)
+    sbm, mlp_sbm = _layer_sbms()
     sbm.set_name_prefix(f"attn{i}_")
     with _private_shared_hbm():
         a_rank, _k, _v = GA.attention_block_tkg(
@@ -313,8 +331,7 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
     a_total = _tp_all_reduce(a_priv, replica_group, f"a_L{i}")
 
     # MLP on h1 = h + a_total via the fused add (as in decoder_layer); mo is this rank's partial sum.
-    mlp_sbm = SbufManager(0, SBUF_KIB * 1024)  # nkilib mlp needs a manual SBM; prefix keeps names unique
-    mlp_sbm.set_name_prefix(f"mlp{i}_")
+    mlp_sbm.set_name_prefix(f"mlp{i}_")  # nkilib mlp needs a manual SBM; prefix keeps names unique
     with _private_shared_hbm():
         mo, h1 = M.mlp(
             a_total.reshape((B, 1, H)), w_gate[i], w_up[i], w_down[i], ln2[i],
