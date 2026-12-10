@@ -184,8 +184,8 @@ def layers_source_tp4(n_layers):
     ])
 
 
-def shard_weights(weights: dict, rank: int) -> dict:
-    """Return a copy of the stacked mega weights sharded for TP4 rank `rank`.
+def shard_weights(weights: dict, rank: int, tp: int = TP4) -> dict:
+    """Return a copy of the stacked mega weights sharded for rank `rank` of `tp` (shapes below for TP4).
 
     Input shapes (TP1 mega):
       wqkv  [L, H, (HQ+2*HKV)*D] = [36, 4096, 6144]
@@ -202,31 +202,32 @@ def shard_weights(weights: dict, rank: int) -> dict:
     Non-weight tensors (ln1, q_norm, k_norm, ln2, embed, etc.) are replicated.
     """
     r = rank
+    hq, hkv, f = HQ // tp, HKV // tp, F // tp  # per-rank Q heads, KV heads, MLP columns
     out = {}
     for name, arr in weights.items():
         if name == "wqkv":
             # cols: 0..HQ*D = Q heads, then HKV*D = K heads, then HKV*D = V heads
-            q_start, q_end = r * HQ_PER_RANK * D, (r + 1) * HQ_PER_RANK * D
-            k_start, k_end = HQ * D + r * HKV_PER_RANK * D, HQ * D + (r + 1) * HKV_PER_RANK * D
-            v_start, v_end = (HQ + HKV) * D + r * HKV_PER_RANK * D, (HQ + HKV) * D + (r + 1) * HKV_PER_RANK * D
+            q_start, q_end = r * hq * D, (r + 1) * hq * D
+            k_start, k_end = HQ * D + r * hkv * D, HQ * D + (r + 1) * hkv * D
+            v_start, v_end = (HQ + HKV) * D + r * hkv * D, (HQ + HKV) * D + (r + 1) * hkv * D
             out[name] = np.concatenate([arr[..., q_start:q_end],
                                          arr[..., k_start:k_end],
                                          arr[..., v_start:v_end]], axis=-1)
         elif name == "wo":
-            # row-shard: each rank gets HQ_PER_RANK*D rows out of HQ*D
-            start, end = r * HQ_PER_RANK * D, (r + 1) * HQ_PER_RANK * D
+            # row-shard: each rank gets hq*D rows out of HQ*D
+            start, end = r * hq * D, (r + 1) * hq * D
             out[name] = arr[..., start:end, :]
         elif name in ("w_gate", "w_up"):
-            # column-shard: each rank gets F//TP4 columns
-            start, end = r * (F // TP4), (r + 1) * (F // TP4)
+            # column-shard: each rank gets F//tp columns
+            start, end = r * f, (r + 1) * f
             out[name] = arr[..., start:end]
         elif name == "w_down":
-            # row-shard: each rank gets F//TP4 rows
-            start, end = r * (F // TP4), (r + 1) * (F // TP4)
+            # row-shard: each rank gets F//tp rows
+            start, end = r * f, (r + 1) * f
             out[name] = arr[..., start:end, :]
         elif name == "mask":
-            # mask has shape [1, B, HQ, 1]; shard to [1, B, HQ_PER_RANK, 1]
-            start, end = r * HQ_PER_RANK, (r + 1) * HQ_PER_RANK
+            # mask has shape [1, B, HQ, 1]; shard to [1, B, hq, 1]
+            start, end = r * hq, (r + 1) * hq
             out[name] = arr[..., start:end, :]
         else:
             out[name] = arr  # replicated: ln1, q_norm, k_norm, ln2, embed, etc.
@@ -614,24 +615,25 @@ def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4) -> dict:
     return m
 
 
-def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS):
-    """Compile the TP4 prefill NEFF for one bucket into out_dir (NKI_ARTIFACTS_DIR must be out_dir)."""
+def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS, tp=TP4):
+    """Compile the prefill NEFF for one bucket into out_dir (NKI_ARTIFACTS_DIR must be out_dir). `tp` and
+    `n_layers` other than 4 and 36 are for device checks (TP8, one layer against NumPy)."""
     import importlib.util
 
     import nki
 
     from .kernels import prefill_tp4 as P
     src = Path(out_dir) / "prefill_kernel.py"
-    src.write_text(P.prefill_source(bucket, n_layers, TP4, V, NUM_PAGES_TP4, MAX_POS_TP4))
+    src.write_text(P.prefill_source(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4))
     spec = importlib.util.spec_from_file_location(f"qwen3_prefill_{bucket}_kernel", src)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {src}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    args = P.example_args(bucket, n_layers, TP4, V, NUM_PAGES_TP4, MAX_POS_TP4)
+    args = P.example_args(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4)
     try:
-        getattr(nki, "multi_rank_execute")(mod.prefill, world_size=TP4,  # noqa: B009
-                                           per_rank_inputs=[(args, {}) for _ in range(TP4)])
+        getattr(nki, "multi_rank_execute")(mod.prefill, world_size=tp,  # noqa: B009
+                                           per_rank_inputs=[(args, {}) for _ in range(tp)])
     except ImportError as e:
         if not (Path(out_dir) / "kernel.neff").exists():
             raise
@@ -661,11 +663,13 @@ def main(argv=None):
     pc = sub.add_parser("compile-prefill-tp4")
     pc.add_argument("bucket", type=int)
     pc.add_argument("out")
+    pc.add_argument("--tp", type=int, default=TP4)
+    pc.add_argument("--layers", type=int, default=LAYERS)
     pm = sub.add_parser("add-prefill-tp4", help="add prefill programs to an existing TP4 manifest")
     pm.add_argument("manifest")
     a = ap.parse_args(argv)
     if a.cmd == "compile-prefill-tp4":
-        compile_prefill_tp4(a.out, a.bucket)
+        compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp)
     elif a.cmd == "add-prefill-tp4":
         mp = Path(a.manifest)
         mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text())), indent=1))
