@@ -122,3 +122,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: decode step 16.9 ms at batch 8 vs 13.8 ms at batch 1 (weights read once per step)
 - lesson: The decode kernels viewed prep's [B, D/2] cos/sin as [D/2, B, 1] by reshape; correct only at B=1, so the first batch-8 build produced wrong text even for a single request (pad rows mixed RoPE values into row 0). A batched-vs-alone greedy check found it; the B=1 NumPy checks could not. TTFT at c=8 is queueing-bound (p90 0.51 s at ISL 1024, 1.70 s at 3500): one prefill per step, decodes paused.
 - evidence: `bench/tp8_b8_c8_isl1024_osl512.jsonl`, `bench/tp8_b8_c8_isl3500_osl512.jsonl`, `bench/tp8_b8_c1_isl1024_osl512.jsonl`, `batch_check: 8/8 identical after fix, 0/8 before`
+
+## T022 [kernel] Vocab-sharded decode head (head_tp) at TP8: each rank reads V/TP lm_head columns, all-gather of per-rank (max, index), lowest index on ties -- **kept**
+- when: 2026-12-10T23:00:11+00:00, commit `d072d1e`
+- decode step ms (TP8, 4096 context): 13.8 -> 10.3 (-25.4%)
+- entitlement: head reads 155 MB per rank instead of 1245 MB: 0.36 ms at 435 GB/s (was 2.86 ms floor for the replicated head)
+- lesson: Profile bounds (neuron-nki-profile-querying, DGE capture) put the replicated head at 4.43 ms DMA-bound, 1245 MB per rank. head_tp NEFF 1045 us median vs 4583 us; predicted about 0.5 ms, the rest matches the fixed launch and collective cost seen on the 1-layer NEFF (683 us timed vs 290 us profiled). Same tokens as the old head and NumPy on 5 random inputs x 8 ranks; logit gate unchanged (forced 0.9922, free 3/4). The full lm_head stays resident for prefill. Next gap: per-layer DMA idle 87 us and the first all-reduce (44.7 us vs 11.2 us for the second at the same 8 KB).
+- evidence: `bench/tp8_headtp_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 96.17, TTFT p90 0.215 s`, `bench/tp8_headtp_lnc1_ctx4096_isl3500_stats.json: decode exec p50 10296 us over 28880 steps`, `recall at 2007/3006/3492 tokens: PELICAN`

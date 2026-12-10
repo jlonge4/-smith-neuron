@@ -43,6 +43,7 @@ device; activations pass between NEFFs in shared device buffers.
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
 | v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
+| v3 TP8 LNC1, vocab-sharded head (head_tp), 4096-token context, ISL 3500 / OSL 512 | d072d1e | 10296 | 2981 (`usmith entitle --tp 8`) | 96.17 (1 run, 55 requests) | 0.215 (ISL 3500; prefill step 214.0 ms at C=3584) |
 | v2 TP8 LNC1, 8 cores, 4096-token context, ISL 3500 / OSL 512 | da0454d | 13803 | 2981 (`usmith entitle --tp 8`) | 71.87 (1 run, 42 requests) | 0.216 (ISL 3500; prefill step 214.7 ms at C=3584) |
 
 ## Correctness checks (device against NumPy)
@@ -61,6 +62,8 @@ device; activations pass between NEFFs in shared device buffers.
 | TP8 LNC1 decode | 36 layers in the server | greedy text identical to TP4 ("The capital of France is" -> " Paris. The capital of Italy is Rome. ...") |
 | TP8 LNC1 (batch-8 build, single requests) | logit gate vs fp32 HuggingFace, 4 prompts x 64 tokens, teacher-forced (`logit_gate.py --forced`) | top-1 agreement 0.9922 (2 of 256 positions differ, both in "Trainium is"); passes at --min-top1 0.98 |
 | TP8 LNC1 | same, free-running greedy | 3 of 4 prompts identical for 64 tokens; "Trainium is" diverges at token 5 ("developed by" vs "from"), after which every token differs |
+| TP8 LNC1 head_tp | head_tp NEFF vs replicated head NEFF vs NumPy argmax, 5 random inputs | same token on all 8 ranks, 5 of 5 |
+| TP8 LNC1 head_tp engine | logit gate forced and free, recall at 2007/3006/3492 | forced 0.9922, free 3 of 4 identical (same as before); recall passes |
 | TP1 v0 | logit gate, free-running | top-1 agreement 0.824 (free-running agreement counts every token after the first divergence as a miss) |
 
 ## Baselines (tuned)
@@ -253,3 +256,17 @@ p90 0.51 s; c=8 ISL 3500: 50.3 tok/s, 394.8 output tok/s, TTFT p90 1.70 s; c=1 I
 
 Next for concurrency: chunked prefill (prefill pauses all decodes today), decode buckets 1..128 in one
 manifest (the mask weight is per batch size), KV pool sized from free HBM, NumPy check at batch > 1.
+
+## 2026-12-10 Profile, bounds and the vocab-sharded head (TP8 LNC1, B=1)
+
+Device profiles (DGE capture, `neuron-nki-profile-querying` bounds) of the TP8 decode NEFFs:
+the replicated head took 4.43 ms, DMA-bound, reading the full 1245 MB lm_head on every rank (floor
+2.86 ms at 435 GB/s); one decoder layer takes 265 us against a 116 us DMA floor. head_tp gives each
+rank V/8 lm_head columns and all-gathers (max, index): head NEFF 4583 -> 1045 us, decode step
+13.80 -> 10.30 ms, ISL 3500 interactivity p90 71.9 -> 96.2 tok/s, TTFT p90 0.215 s (T022).
+
+Per layer: 87 us DMA idle (the first all-reduce 44.7 us, the second 11.2 us at the same 8 KB, so rank
+skew before it), 61 us DMA below peak (most bytes in 8 to 32 KB transfers).
+
+Next: cut the per-layer all-reduce cost (SBUF collectives instead of HBM round trips; find the rank skew
+before the first one), then DMA transfer sizes in the attention and MLP weight loads.
