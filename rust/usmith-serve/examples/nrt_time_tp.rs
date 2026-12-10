@@ -20,7 +20,9 @@ unsafe impl Send for SendPtr {}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).context("usage: nrt_time_tp NEFF [tp] [k] [n_ops] [start_core]")?;
+    let path = args
+        .get(1)
+        .context("usage: nrt_time_tp NEFF [tp] [k] [n_ops] [start_core]")?;
     let tp: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(4);
     let k: usize = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(20);
     let n_ops: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(1);
@@ -84,9 +86,7 @@ fn run(neff: &[u8], tp: usize, k: usize, n_ops: usize, start: i32) -> Result<()>
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let med = times[k / 2];
     let min = times[0];
-    println!(
-        "NEFF (tp={tp}): {k} runs, median {med:.1} us, min {min:.1} us",
-    );
+    println!("NEFF (tp={tp}): {k} runs, median {med:.1} us, min {min:.1} us",);
     if n_ops > 1 {
         println!(
             "per op ({n_ops}): median {:.2} us, min {:.2} us",
