@@ -53,7 +53,9 @@ device; activations pass between NEFFs in shared device buffers.
 | TP4 LNC1 prefill | 1 layer, 200 tokens front-padded into C=256 | next token 193 equals NumPy top-1 on all 4 ranks |
 | TP4 LNC1 prefill | 36 layers in the server | greedy text identical to one-token prefill; recall of a planted word at 146, 626 and 1346 prompt tokens |
 | TP4 LNC1, 4096 context | 36 layers in the server, C=3584 | recall of a planted word at 2007, 3006, 3492 prompt tokens; greedy text unchanged vs 2048 build |
-| TP8 LNC1 | any | not checked against NumPy yet (only 2-layer prefill timing, T018) |
+| TP4 LNC1 prefill | production prefill NEFF, 1 layer, real layer-0 weights, 200 tokens front-padded into C=256 | next token 113665 equals NumPy top-1 on all 4 ranks; K/V rel <= 0.0050 |
+| TP8 LNC1 prefill | same check at TP8 | next token 113665 equals NumPy top-1 on all 8 ranks; K/V rel <= 0.0050 |
+| TP8 LNC1 decode | any | not checked yet |
 | any | logit gate vs fp32 CPU reference | fails (TP1 v0: top-1 agreement 0.824); not run at TP4 |
 
 ## Baselines (tuned)
