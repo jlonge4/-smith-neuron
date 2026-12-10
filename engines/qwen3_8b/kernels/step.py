@@ -140,10 +140,17 @@ def mlp(a, x, ln2, w_gate, w_up, w_down, k_new, v_new, kv_rows, k_cache, v_cache
 
 @nki.jit
 def head(x, norm, lm_head):
-    logits = Q.qkv(x.reshape((B, 1, H)), lm_head, fused_norm_type=Q.NormType.RMS_NORM,
-                   gamma_norm_weights=norm, norm_eps=EPS)
-    _vals, idx = cascaded_max(logits.reshape((B, V)))
-    return idx
+    # Every TP rank runs the head; at LNC1 the two ranks of an HBM pair would share nkilib's shared_hbm
+    # logits and max buffers and read each other's partial writes, so keep them in private HBM.
+    xp = nl.ndarray((B, H), dtype=x.dtype, buffer=nl.hbm, name="head_x")
+    nl.store(xp, value=nl.load(x.reshape((B, H))))
+    with _private_shared_hbm():
+        logits = Q.qkv(xp.reshape((B, 1, H)), lm_head, fused_norm_type=Q.NormType.RMS_NORM,
+                       gamma_norm_weights=norm, norm_eps=EPS)
+        _vals, idx = cascaded_max(logits.reshape((B, V)))
+    out = nl.ndarray(idx.shape, dtype=idx.dtype, buffer=nl.shared_hbm)
+    nl.store(out, value=nl.load(idx))
+    return out
 
 
 def decoder_layer(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
