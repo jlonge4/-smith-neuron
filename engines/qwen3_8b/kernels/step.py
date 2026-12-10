@@ -254,6 +254,7 @@ def decoder_layer(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
 #   shared: attention and MLP managers both span [0, SBUF_KIB), so MLP weight loads wait for attention's SBUF
 #   split:  attention [0, USMITH_SBUF_ATTN_KIB), MLP the rest; the two never alias, so loads can overlap
 #   auto:   both managers let the compiler place every buffer
+#   attn_auto / attn_high / attn_above: MLP keeps [0, SBUF_KIB); attention compiler-placed, at the top, or above it
 SBUF_MODE = os.environ.get("USMITH_SBUF_MODE", "shared")
 SBUF_ATTN_KIB = int(os.environ.get("USMITH_SBUF_ATTN_KIB", "72"))
 
@@ -264,6 +265,12 @@ def _layer_sbms():
         return SbufManager(0, SBUF_ATTN_KIB * 1024), SbufManager(SBUF_ATTN_KIB * 1024, top)
     if SBUF_MODE == "auto":
         return SbufManager(0, top, use_auto_alloc=True), SbufManager(0, top, use_auto_alloc=True)
+    if SBUF_MODE == "attn_auto":  # nkilib mlp needs a manual SBM with all 200 KiB; attention lets the compiler place
+        return SbufManager(0, top, use_auto_alloc=True), SbufManager(0, top)
+    if SBUF_MODE == "attn_high":  # attention in the top USMITH_SBUF_ATTN_KIB, MLP's stack grows from 0
+        return SbufManager(top - SBUF_ATTN_KIB * 1024, top), SbufManager(0, top)
+    if SBUF_MODE == "attn_above":  # attention above MLP's 200 KiB (needs SBUF past SBUF_KIB)
+        return SbufManager(top, top + SBUF_ATTN_KIB * 1024), SbufManager(0, top)
     return SbufManager(0, top), SbufManager(0, top)
 
 
