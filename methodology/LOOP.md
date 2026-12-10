@@ -34,8 +34,8 @@ and this file, then continue from STATUS.
   * how it will be measured, and which gates it risks.
 * Prefer directions that remove the largest attributed gap. Prefer reuse of past wins (TACTICS).
 * Generate each brief with `usmith brief` (methodology/BRIEF.md).
-* Before proposing another argument or flag change to a library kernel, check KERNELS.md "When to write
-  your own kernel". If it applies to the node, the direction is an engine-owned kernel.
+* Specialize library kernels largest gap first, following KERNELS.md "Specializing a library kernel to the
+  model's shapes": profile the kernel at the engine's shapes, name the loss, remove it in a vendored copy.
 
 ## 4. Try directions in parallel
 * One subagent per direction, each in its own git worktree and on its own NeuronCores

@@ -16,8 +16,8 @@ the author specifies, so what the agent writes is what runs.
    the model, its calls into nkilib give arguments, layouts and kernel choices (prefill CTE vs decode TKG,
    TP sharding) that are known to work on device. Start from those, then specialize. Using a decode
    (TKG) kernel for prefill shapes, or working out arguments by trial, costs a device compile per
-   mistake. The library is the starting point for v0, not the engine. See "When to write your own
-   kernel" below.
+   mistake. The library kernel is where specialization starts. See "Specializing a library kernel to
+   the model's shapes" below.
 4. **Author** with the `neuron-nki-writing` skill. It reads `references/nki-language-constraint.md`
    before writing any NKI. Fix compile errors with `neuron-nki-debugging` (an index of the NCC error
    codes). Look up APIs with `neuron-nki-docs`.
@@ -29,23 +29,25 @@ the author specifies, so what the agent writes is what runs.
 7. **Register:** add `kernel name -> "engines.<engine>.kernels.<file>:<function>"` to `NKI_KERNELS` in
    `engines/<engine>/engine.py`.
 
-## When to write your own kernel
+## Specializing a library kernel to the model's shapes
 
-An engine that runs the same library kernels as a baseline can only beat it on launches and glue. The
-large gains come from kernels written for one model's exact shapes. Stop tuning a library kernel and
-write an engine-owned one for a node when both hold:
+Once the base engine runs on library kernels, the work is: take the model's exact shapes, profile
+where each library kernel loses time at those shapes, and remove those losses one at a time, largest
+first. Do not start a kernel from scratch: a from-scratch decode MLP was 7.8x slower than the library
+kernel it was meant to replace (campaign TACTICS). Steps:
 
-1. `usmith attribute` puts the node at more than 1.3x its floor, and the node's gap is one of the two
-   largest in the step.
-2. Either two directions that only change the library kernel's arguments or flags on that node are
-   logged dropped or inconclusive in TACTICS, or the attributed cause is something the library's
-   arguments do not control (DMA queue choice, tile order, layout, prefetch across a kernel boundary).
+1. Rank nodes by measured gap (`usmith attribute`: span minus floor). Take the largest.
+2. Profile that kernel alone at the engine's shapes (`neuron-nki-profiling`,
+   `neuron-nki-profile-querying`): DMA count and bytes per DMA, queues used, engine busy and idle time,
+   waits between load and compute. Name the loss and the instructions (NKI source lines) that cause it.
+3. If a library argument removes the loss, use it. Otherwise vendor the library kernel into
+   `engines/<engine>/kernels/` and change only what removes that loss (tile sizes for these shapes, DMA
+   size and queue assignment, prefetch order, dropped generality). Keep its numerics test passing.
+4. Measure the kernel and the step. Keep the change only if both improve. Log it in TACTICS with the
+   loss it removed and the numbers. Repeat from step 1.
 
-The engine-owned kernel goes in `engines/<engine>/kernels/`. It is specialized to the engine's bucket
-shapes and TP shard only, follows the workflow above (spec, entitlement in the docstring, simulator
-test, device test), and is kept only if it beats the library kernel on device at every bucket it
-serves. Copying the library kernel as the first version is allowed. The direction's TACTICS entry
-names the library directions that triggered it.
+Arguments and flags come first because they are cheap. When two of them on a node are dropped or
+inconclusive, or the loss is something they cannot reach, go to the vendored copy.
 
 ## Calling convention (needed by `usmith lower`)
 

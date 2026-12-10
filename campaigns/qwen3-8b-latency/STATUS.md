@@ -80,7 +80,8 @@ flags are no-ops, SbufManager above 200 KiB does not compile, no column tiling, 
    per NEFF, stacked 36 times, writing the KV cache the decode NEFF reads; measured TTFT at ISL 1024.
 2. **Then specialize every kernel to this model's TP4 shard shapes** (per rank: H=4096, 8 Q heads,
    2 KV heads, head_dim 128, F_shard=3072, decode B=1, prefill C=1024), ranked by measured gap vs floor
-   (`usmith attribute`). Rule: methodology/KERNELS.md "When to write your own kernel".
+   (`usmith attribute`): profile each nkilib kernel at these shapes and remove its losses largest first,
+   in vendored copies (methodology/KERNELS.md "Specializing a library kernel to the model's shapes").
 
 Measured so far at the TP4 shard (trn2-lnc1, one core per rank):
 | path | node | measured us | floor us | ratio | source |
