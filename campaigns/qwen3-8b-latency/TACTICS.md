@@ -136,3 +136,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: 87 us DMA idle per layer (profile bounds)
 - lesson: nkilib mlp_tkg requires a manual SBM with 200 KiB free, so split and auto fail its assert; attention above 200 KiB fails 'Not enough SBUF space for qkv projection weight'. Attention compiler-placed 315.2 us, top 48 KiB 305.9, top 96 KiB 291.0, all slower than shared 281.0; all match NumPy (rel 0.0054). SBUF aliasing is not what keeps DMA idle; the profile shows nothing runs during the first all-reduce.
 - evidence: `sbx.sh: device total_time from summary-json, nrt_time_tp 20 runs, l1_check rank0/rank4`
+
+## T024 [between] One NEFF per TP8 decode step (step_tp): prep, 36 layers and head_tp in one kernel -- **kept**
+- when: 2026-12-10T23:45:09+00:00, commit `c67a6bb`
+- decode step ms (TP8, 4096 context): 10.3 -> 9.43 (-8.4%)
+- entitlement: each collective NEFF launch measured 0.4 to 0.6 ms over its device time (1-layer 683 timed vs 281 device; 36-layer 9053 vs 8465); two launches removed
+- lesson: Predicted 0.8 to 1.0 ms from the timed-vs-device gap, measured 0.87 ms. prep runs under _private_shared_hbm inside the fused kernel so the two ranks of an HBM pair do not share its outputs. Compile 2 minutes. Logit gate and recall unchanged. The remaining gap between server step (9.43 ms) and layer device time (8.47 ms) is head_tp plus one launch.
+- evidence: `bench/tp8_fused_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 105.69, TTFT p90 0.215 s`, `bench/tp8_fused_lnc1_ctx4096_isl3500_stats.json: decode exec p50 9432 us over 31435 steps`, `logit gate forced 0.9922, free 3/4; recall 2007/3006/3492`

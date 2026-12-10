@@ -43,6 +43,7 @@ device; activations pass between NEFFs in shared device buffers.
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
 | v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
+| v4 TP8 LNC1, one NEFF per step (step_tp), 4096-token context, ISL 3500 / OSL 512 | c67a6bb | 9432 | 2981 (`usmith entitle --tp 8`) | 105.69 (1 run, 60 requests) | 0.215 (ISL 3500) |
 | v3 TP8 LNC1, vocab-sharded head (head_tp), 4096-token context, ISL 3500 / OSL 512 | d072d1e | 10296 | 2981 (`usmith entitle --tp 8`) | 96.17 (1 run, 55 requests) | 0.215 (ISL 3500; prefill step 214.0 ms at C=3584) |
 | v2 TP8 LNC1, 8 cores, 4096-token context, ISL 3500 / OSL 512 | da0454d | 13803 | 2981 (`usmith entitle --tp 8`) | 71.87 (1 run, 42 requests) | 0.216 (ISL 3500; prefill step 214.7 ms at C=3584) |
 
@@ -270,3 +271,11 @@ skew before it), 61 us DMA below peak (most bytes in 8 to 32 KB transfers).
 
 Next: cut the per-layer all-reduce cost (SBUF collectives instead of HBM round trips; find the rank skew
 before the first one), then DMA transfer sizes in the attention and MLP weight loads.
+
+## 2026-12-10 One NEFF per decode step (TP8 LNC1, B=1)
+
+prep, the 36 layers and head_tp now compile into one NEFF (step_tp, default with head_tp). Each collective
+NEFF launch cost 0.4 to 0.6 ms over its device time; removing two launches took the step from 10.30 to
+9.43 ms, ISL 3500 interactivity p90 96.2 -> 105.7 tok/s (T024). Gates unchanged. Dropped: separate SBUF
+ranges for attention and MLP (T023). Next: SBUF all-reduce (USMITH_AR_SBUF, testing), then the 87 us
+per-layer DMA idle and the wqkv / wo load efficiency (203 and 211 GB/s).
