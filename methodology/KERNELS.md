@@ -12,7 +12,11 @@ the author specifies, so what the agent writes is what runs.
    (`methodology/ENTITLEMENT.md`, Level 1). Write the numbers in the kernel's docstring.
 3. **Start from the NKI Library** when it has the op (RMSNorm, attention, MLP, etc.:
    `aws-neuron/nki-library`). Specialize it to this model's exact shapes. Generality is what we are
-   removing.
+   removing. **Copy the call sites first:** when a baseline (vllm-neuron, sglang-neuron) already serves
+   the model, its calls into nkilib give arguments, layouts and kernel choices (prefill CTE vs decode TKG,
+   TP sharding) that are known to work on device. Start from those, then specialize. Using a decode
+   (TKG) kernel for prefill shapes, or working out arguments by trial, costs a device compile per
+   mistake.
 4. **Author** with the `neuron-nki-writing` skill. It reads `references/nki-language-constraint.md`
    before writing any NKI. Fix compile errors with `neuron-nki-debugging` (an index of the NCC error
    codes). Look up APIs with `neuron-nki-docs`.
