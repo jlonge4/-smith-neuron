@@ -26,6 +26,22 @@ import nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention
 
 
 @contextmanager
+def _private_shared_hbm():
+    """Allocate nkilib's internal ``nl.shared_hbm`` tensors in private ``nl.hbm`` while tracing a call.
+
+    At LNC1 a ``shared_hbm`` tensor is one buffer for both cores of an HBM pair, so two TP ranks on one pair
+    overwrite each other's attention and MLP intermediates (methodology/DEVICE.md). Inputs passed to the
+    call must be private HBM too (nkilib checks the input buffer against ``nl.shared_hbm``).
+    """
+    shared = nl.shared_hbm
+    nl.shared_hbm = nl.hbm
+    try:
+        yield
+    finally:
+        nl.shared_hbm = shared
+
+
+@contextmanager
 def _tp4_qk_subscope():
     """Monkeypatch _process_head_group so Q and K norm calls use unique sub-scopes.
 
@@ -214,53 +230,43 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
     # duplicate errors, so we avoid it here.
     none = GA.QuantizationType.NONE
     reset_trace_state()
-    set_dma_name_scope(None)   # ensure no stale scope from prior layers
+    set_dma_name_scope(f"L{i}_")
+    hp = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"hp_L{i}")  # private copy (see above)
+    nl.store(hp, value=nl.load(h.reshape((B, H))))
     sbm = SbufManager(0, SBUF_KIB * 1024)
     sbm.set_name_prefix(f"attn{i}_")
-
-    # Attention: rank-local QKV heads and KV cache.
-    # Returns pre-residual partial o_proj output a_rank.
-    a_rank, _k, _v = GA.attention_block_tkg(
-        h.reshape((B, 1, H)), None, True, EPS, ln1[i],
-        wqkv[i], None, none, None, None,
-        True, EPS, q_norm[i], k_norm[i],
-        cos.reshape((D // 2, B, 1)), sin.reshape((D // 2, B, 1)), True,
-        False, EPS, None, None,
-        False, block_tables, k_cache, v_cache, mask, None,
-        True, kv_rows,
-        wo[i], None, none, None, None, False,
-        False,
-        pos_ids=pos_ids, sbm=sbm,
-    )
-    # Store attention output to private HBM (a_rank may be in SBUF; nl.store/load handles both).
-    a_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm)
+    with _private_shared_hbm():
+        a_rank, _k, _v = GA.attention_block_tkg(
+            hp.reshape((B, 1, H)), None, True, EPS, ln1[i],
+            wqkv[i], None, none, None, None,
+            True, EPS, q_norm[i], k_norm[i],
+            cos.reshape((D // 2, B, 1)), sin.reshape((D // 2, B, 1)), True,
+            False, EPS, None, None,
+            False, block_tables, k_cache, v_cache, mask, None,
+            True, kv_rows,
+            wo[i], None, none, None, None, False,
+            False,
+            pos_ids=pos_ids, sbm=sbm,
+        )
+    set_dma_name_scope(None)
+    a_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"a_priv_L{i}")
     nl.store(a_priv, value=nl.load(a_rank.reshape((B, H))))
-    # All-reduce partial attention output: each rank contributed one block of Q heads.
     a_total = _tp_all_reduce(a_priv, replica_group, f"a_L{i}")
 
-    # Attention residual: h1 = h + a_total.
-    h1 = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h1_L{i}")
-    nl.store(h1, value=nl.add(nl.load(h.reshape((B, H))), nl.load(a_total)))
-
-    # MLP: rank-local sharded weights, no residual connection.
-    mlp_sbm = SbufManager(0, SBUF_KIB * 1024)
-    mlp_sbm.set_name_prefix(f"mlp{i}_")
-    mo_out = M.mlp(
-        h1.reshape((B, 1, H)), w_gate[i], w_up[i], w_down[i], ln2[i],
-        fused_add_tensor=None, store_fused_add_result=False,
-        normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm,
-    )
-    # M.mlp may return a single tensor or a list; extract the first element.
-    mo_rank = mo_out[0] if isinstance(mo_out, (list, tuple)) else mo_out
-    # Store MLP output to private HBM (mo_rank may be in SBUF; nl.store/load handles both).
-    mo_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm)
-    nl.store(mo_priv, value=nl.load(mo_rank.reshape((B, H))))
-    # All-reduce partial MLP output.
+    # MLP on h1 = h + a_total via the fused add (as in decoder_layer); mo is this rank's partial sum.
+    with _private_shared_hbm():
+        mo, h1 = M.mlp(
+            a_total.reshape((B, 1, H)), w_gate[i], w_up[i], w_down[i], ln2[i],
+            fused_add_tensor=hp.reshape((B, 1, H)), store_fused_add_result=True,
+            normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=None,
+        )
+    mo_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"mo_priv_L{i}")
+    nl.store(mo_priv, value=nl.load(mo.reshape((B, H))))
     mo_total = _tp_all_reduce(mo_priv, replica_group, f"mo_L{i}")
 
     # MLP residual: hn = h1 + mo_total.
     hn = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h_L{i}")
-    nl.store(hn, value=nl.add(nl.load(h1), nl.load(mo_total)))
+    nl.store(hn, value=nl.add(nl.load(h1.reshape((B, H))), nl.load(mo_total)))
     return hn
 
 
