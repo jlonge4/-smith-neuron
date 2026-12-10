@@ -44,8 +44,14 @@ HKV_PER_RANK = HKV // TP4  # 2 KV heads per rank
 
 # TP4 KV-cache layout: attention_block_tkg auto-halves block_length from 32 to 16 at this
 # context budget, so we use PAGE=16 from the start to keep the host and NEFF in sync.
-# MAX_PAGES_TP4 = 128 preserves the same 2048-token context (16 × 128).
-PAGE_TP4, MAX_PAGES_TP4, NUM_PAGES_TP4 = 16, 128, 257  # page 0 is the engine scratch page
+# Context length: USMITH_TP4_CONTEXT tokens (default 2048, i.e. 128 pages of 16). Read at import, so the
+# compile subprocesses inherit it; NEFFs and manifest must be built with the same value. Two full-length
+# sequences fit the cache; page 0 is the engine scratch page.
+CTX_TP4 = int(os.environ.get("USMITH_TP4_CONTEXT", "2048"))
+PAGE_TP4 = 16
+MAX_PAGES_TP4 = CTX_TP4 // PAGE_TP4
+NUM_PAGES_TP4 = 2 * MAX_PAGES_TP4 + 1
+MAX_POS_TP4 = CTX_TP4
 
 
 def bf16():
@@ -53,12 +59,12 @@ def bf16():
     return ml_dtypes.bfloat16
 
 
-def example_args(part):
+def example_args(part, max_pos=MAX_POS):
     """Zero arrays with each kernel's argument shapes, in argument order (for compiling)."""
     bt, z = bf16(), np.zeros
     cache = z((NUM_PAGES, HKV, PAGE, D), bt)
     return {
-        "prep": [z(B, np.int32), z(B, np.int32), z((V, H), bt), z((MAX_POS, D // 2), bt), z((MAX_POS, D // 2), bt)],
+        "prep": [z(B, np.int32), z(B, np.int32), z((V, H), bt), z((max_pos, D // 2), bt), z((max_pos, D // 2), bt)],
         "attn": [z((B, H), bt), z((B, 1), np.float32), z((B, D // 2), bt), z((B, D // 2), bt),
                  z((B, HKV, MAX_PAGES), np.int32), z((1, B, HQ, 1), np.uint8), z((1, H), bt),
                  z((H, (HQ + 2 * HKV) * D), bt), z((1, D), bt), z((1, D), bt), z((HQ * D, H), bt), cache, cache.copy()],
@@ -275,7 +281,7 @@ def compile_part(part, out_dir, tp: int = 1):
             args_list = example_args_tp4_1L()
             args_tuple = tuple(args_list)
         else:
-            args_tuple = tuple(example_args(part))
+            args_tuple = tuple(example_args(part, MAX_POS_TP4))
         per_rank = [(args_tuple, {}) for _ in range(TP4)]
         try:
             execute(_kernel(part, out_dir), world_size=TP4, per_rank_inputs=per_rank)
@@ -317,8 +323,8 @@ def layer_weights(sd, i):
     }
 
 
-def global_weights(sd):
-    ang = np.arange(MAX_POS, dtype=np.float32)[:, None] * THETA ** (-np.arange(0, D, 2, dtype=np.float32) / D)
+def global_weights(sd, max_pos=MAX_POS):
+    ang = np.arange(max_pos, dtype=np.float32)[:, None] * THETA ** (-np.arange(0, D, 2, dtype=np.float32) / D)
     lm = sd["lm_head.weight"] if "lm_head.weight" in sd else sd["model.embed_tokens.weight"]
     return {"embed": sd["model.embed_tokens.weight"], "cos_table": np.cos(ang), "sin_table": np.sin(ang),
             "mask": np.ones((1, B, HQ, 1), np.uint8), "norm": sd["model.norm.weight"][None], "lm_head": lm.T}
@@ -385,7 +391,7 @@ def build_tp4(model_path, out, reuse_neffs=False):
         )))
     print("exporting TP4 weights ...")
     sd = load_hf(model_path)
-    global_w = global_weights(sd)
+    global_w = global_weights(sd, MAX_POS_TP4)
     # Build stacked weights (TP1 mega format), then shard per rank.
     per = {w: [] for w in LAYER_WEIGHTS}
     for i in range(LAYERS):
@@ -473,7 +479,7 @@ def build_split_tp4(model_path, out, reuse_neffs=False):
         )))
     print("exporting TP4 split weights ...")
     sd = load_hf(model_path)
-    global_w = global_weights(sd)
+    global_w = global_weights(sd, MAX_POS_TP4)
     # Build stacked weights for sharding.
     per = {w: [] for w in LAYER_WEIGHTS}
     for i in range(LAYERS):
@@ -583,7 +589,8 @@ def build(model_path, out, reuse_neffs=False, mode="mega"):
     print(f"wrote {out}/manifest.json ({mode}): {len(m['resident'])} resident tensors, {n} calls per step")
 
 
-PREFILL_BUCKETS_TP4 = (256, 1024, 2048)  # one chunk per prompt: the largest bucket is the whole context
+# One chunk per prompt (the kernel attends within its chunk only), so the largest bucket is the whole context.
+PREFILL_BUCKETS_TP4 = tuple(b for b in (256, 1024, 2048, 3584) if b < CTX_TP4) + (CTX_TP4,)
 
 
 def prefill_program_tp4(bucket):
@@ -615,13 +622,13 @@ def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS):
 
     from .kernels import prefill_tp4 as P
     src = Path(out_dir) / "prefill_kernel.py"
-    src.write_text(P.prefill_source(bucket, n_layers, TP4, V))
+    src.write_text(P.prefill_source(bucket, n_layers, TP4, V, NUM_PAGES_TP4, MAX_POS_TP4))
     spec = importlib.util.spec_from_file_location(f"qwen3_prefill_{bucket}_kernel", src)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {src}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    args = P.example_args(bucket, n_layers, TP4, V)
+    args = P.example_args(bucket, n_layers, TP4, V, NUM_PAGES_TP4, MAX_POS_TP4)
     try:
         getattr(nki, "multi_rank_execute")(mod.prefill, world_size=TP4,  # noqa: B009
                                            per_rank_inputs=[(args, {}) for _ in range(TP4)])

@@ -34,3 +34,18 @@ def test_eos_lists_every_end_token(tmp_path):
     (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": [151645, 151643]}))
     (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 151645}))
     assert dev._eos(tmp_path) == [151645, 151643]
+
+
+def test_tp4_context_from_env():
+    """USMITH_TP4_CONTEXT sizes the TP4 cache, rope tables and prefill buckets; 2048 is the default."""
+    import subprocess
+    import sys
+
+    code = ("from engines.qwen3_8b import device as d; "
+            "print(d.MAX_PAGES_TP4, d.NUM_PAGES_TP4, d.MAX_POS_TP4, list(d.PREFILL_BUCKETS_TP4))")
+    def run(env):
+        import os
+        return subprocess.run([sys.executable, "-c", code], env={**os.environ, **env}, capture_output=True,
+                              text=True, check=True).stdout.strip().split(maxsplit=3)
+    assert run({}) == ["128", "257", "2048", "[256, 1024, 2048]"]
+    assert run({"USMITH_TP4_CONTEXT": "4096"}) == ["256", "513", "4096", "[256, 1024, 2048, 3584, 4096]"]

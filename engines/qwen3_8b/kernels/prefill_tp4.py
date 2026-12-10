@@ -56,14 +56,17 @@ def _prefill_trace_patches():
 
 
 TP = 4
-H, D, EPS, PAGE, NP = 4096, 128, 1e-6, 16, 257
+H, D, EPS, PAGE = 4096, 128, 1e-6, 16
 C = NL = HQ = HKV = F = TH = V = 0
+NP, MAX_POS = 257, 2048  # KV-cache pages per rank and rope-table rows: must match the decode manifest
 
 
-def configure(c: int, n_layers: int = 36, tp: int = TP, vocab: int = 151936):
-    """Set the chunk length, layer count, TP degree and vocab the kernel is traced for (one per process)."""
-    global C, NL, TP, HQ, HKV, F, TH, V
-    C, NL, TP, V = c, n_layers, tp, vocab
+def configure(c: int, n_layers: int = 36, tp: int = TP, vocab: int = 151936, num_pages: int = 257,
+              max_pos: int = 2048):
+    """Set the chunk length, layer count, TP degree, vocab and cache/rope sizes the kernel is traced for
+    (one per process)."""
+    global C, NL, TP, HQ, HKV, F, TH, V, NP, MAX_POS
+    C, NL, TP, V, NP, MAX_POS = c, n_layers, tp, vocab, num_pages, max_pos
     HQ, HKV, F = 32 // tp, 8 // tp, 12288 // tp
     TH = HQ + 2 * HKV
 
@@ -360,7 +363,8 @@ ARGS = (
 )
 
 
-def prefill_source(c: int, n_layers: int, tp: int = TP, vocab: int = 151936) -> str:
+def prefill_source(c: int, n_layers: int, tp: int = TP, vocab: int = 151936, num_pages: int = 257,
+                   max_pos: int = 2048) -> str:
     """Source of the prefill kernel for one bucket: each layer's KV cache is its own argument (k_cache_<i>,
     v_cache_<i>) so the engine binds the same resident caches as decode. Generated because NKI kernels take
     no variadic or list arguments."""
@@ -372,7 +376,7 @@ def prefill_source(c: int, n_layers: int, tp: int = TP, vocab: int = 151936) -> 
             "import nki",
             "from engines.qwen3_8b.kernels import prefill_tp4 as P",
             "",
-            f"P.configure({c}, {n_layers}, {tp}, {vocab})",
+            f"P.configure({c}, {n_layers}, {tp}, {vocab}, {num_pages}, {max_pos})",
             "",
             "",
             "@nki.jit",
@@ -384,20 +388,20 @@ def prefill_source(c: int, n_layers: int, tp: int = TP, vocab: int = 151936) -> 
     )
 
 
-def example_args(c: int, n_layers: int, tp: int = TP, vocab: int = 151936):
+def example_args(c: int, n_layers: int, tp: int = TP, vocab: int = 151936, num_pages: int = 257,
+                 max_pos: int = 2048):
     """Zero arrays in the prefill kernel's argument order (per-rank shapes), for compiling."""
-    configure(c, n_layers, tp, vocab)
+    configure(c, n_layers, tp, vocab, num_pages, max_pos)
     bf, z = ml_dtypes.bfloat16, np.zeros
     cache = z((NP, HKV, PAGE, D), bf)
-    max_pos = 2048
     return (
         z(C, np.int32),
         z(C, np.int32),
         z(C, np.float32),
         z((C * HKV, 1), np.uint32),
         z((V, H), bf),
-        z((max_pos, D // 2), bf),
-        z((max_pos, D // 2), bf),
+        z((MAX_POS, D // 2), bf),
+        z((MAX_POS, D // 2), bf),
         z((1, H), bf),
         z((H, V), bf),
         z((NL, 1, H), bf),
