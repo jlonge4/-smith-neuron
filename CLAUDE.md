@@ -42,9 +42,10 @@ core pairs). At most 3 agents at a time.
 ## Commands
 ```
 usmith programs  campaigns/<c>                         # verify + summarize bucket programs
-usmith entitle   campaigns/<c> --phase decode --bucket 1 --kv-len 2048 [--node-times n.json]
+usmith entitle   campaigns/<c> --phase decode --bucket 1 --kv-len 2048 [--node-times n.json] [--hardware trn2-lnc1 --tp 1]
+usmith attribute campaigns/<c> --profile-dir <parquet> --map engines.<e>.profile_map:LAYER0 [--hardware ... --tp ...]
 usmith lower     campaigns/<c> --phase decode --bucket 1 -o build/step_decode_1.py
-usmith export    campaigns/<c> --model-path /models/Qwen3-8B -o build/     # manifest + per-rank weights
+usmith export    campaigns/<c> --model-path <hf-model-dir> -o build/     # manifest + per-rank weights
 (cd rust/usmith-serve && cargo run --release --features neuron -- --executor nrt --manifest ../../build/manifest.json)
 (cd rust/usmith-serve && USMITH_PYTHON=$(which python) cargo test -- --include-ignored)   # engine tests + parity
 usmith bench     --url ... --label usmith --cores 4 --concurrency 1 --isl 1024 --osl 512

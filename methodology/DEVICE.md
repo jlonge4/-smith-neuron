@@ -10,12 +10,11 @@ under open questions.
 |---|---|
 | Compile and serve at LNC1: `NEURON_LOGICAL_NC_CONFIG=1`. At the default LNC2, nkilib's gather fails at B=1: `index size (1) must be divisible by num_shards (2)`. | compile error, 2026-12-09 |
 | LNC1 exposes 8 NeuronCores. Cores share HBM capacity in pairs: core 1 failed to allocate while core 0 held 17 GB; core 4 worked. | serve logs, 2026-12-09 |
-| HBM roof: 648 GB/s for one core, counting read + write bytes, with its pair neighbor idle. Whether the two cores of a pair split this bandwidth is not measured. Measure it before placing TP ranks on both cores of a pair. | `scripts/probe/hbm_roof.py`, `campaigns/qwen3-8b-latency/roofs.json` |
-| `nki.execute` writes `$NKI_ARTIFACTS_DIR/kernel.neff`, then raises ImportError because nrtpy is not in the image. That is expected: the Rust `nrt` executor runs the NEFF. | `engines/qwen3_8b/device.py:compile_part` |
+| HBM roof: 648 GB/s for one core, counting read + write bytes, with its pair neighbor idle. Whether the two cores of a pair split this bandwidth is not measured. Measure it before placing TP ranks on both cores of a pair. | `scripts/probe/hbm_roof.py` (512 MiB copy kernel) |
+| `nki.execute` writes `$NKI_ARTIFACTS_DIR/kernel.neff`, then raises ImportError because nrtpy is not in the image. That is expected: the Rust `nrt` executor runs the NEFF. | every compile |
 | NKI parses kernel source from a file. A generated kernel (for example one with a per-layer argument list) must be written to a `.py` file and imported. | `device.py:layers_source` |
 | libnrt refuses a collective NEFF unless `NEURON_RT_ROOT_COMM_ID` is set. On one node use `127.0.0.1:<port>`. | commit d8918d5 |
-| Host time per decode step in usmith-serve: 6.9 µs (p50), 0.14% of a 42.25 ms step. Kernel work, not the host, sets the step time. | `campaigns/qwen3-8b-latency/bench/v1_mega_tp1_stats.json` |
-| Going from 74 NEFF launches per token to 3 saved 7.4 ms (49.6 to 42.2 ms). | TACTICS T004 |
+| Each NEFF launch per step costs time: merging a step's NEFFs into fewer launches is a direction to measure (one campaign saved 0.1 ms per launch removed). | campaign TACTICS |
 
 ## Entitlement on the host you run on
 
@@ -28,24 +27,24 @@ usmith entitle campaigns/<c> --bucket 1 --kv-len 2048 --hardware trn2-lnc1 --tp 
 
 `roofs.json` names the hardware it was measured on. It applies only to that hardware.
 
-Attribute a 1-layer profile from the factory too (`usmith attribute`, `engines/qwen3_8b/profile_map.py`).
-On the production 1-layer decode NEFF (1064.2 µs) it attributes 394.27 of 394.35 MB read. Every
-node's bytes equal its Q within 0.1%, so the decode gap is bandwidth achieved (394 MB / 1064 µs =
-371 GB/s against 648), not extra traffic.
+Attribute a 1-layer profile from the factory too: `usmith attribute <c> --profile-dir <parquet>
+--map engines.<e>.profile_map:LAYER0`. The engine maps library source files to step nodes. The
+check that must hold: every byte the profile reads is attributed, and bytes above a node's Q are
+extra traffic.
 
 ## Composing nkilib kernels in one NEFF
 
-All 36 Qwen3-8B decoder layers run in one NEFF (TACTICS T004 to T006, `kernels/step.py`).
+Facts from putting all decoder layers of a model in one NEFF with nkilib's transformer kernels.
 
 | Fact | Evidence |
 |---|---|
-| Mainline `attention_block_tkg` uses fixed DMA names (for example `qkv_w_sb_block_0`), and mainline mlp uses the fixed prefix `mlp_`. Two layers in one kernel give duplicate-name errors. The gpt_oss giga-kernel fork (`nkilib.models.gpt_oss.c128_giga_kernel`) names DMAs through `set_dma_name_scope`. | T004 |
-| A compiler-allocated (auto) SBUF manager for attention next to mlp's fixed 200 KiB manager gives `NCC_EGCA111` at one layer. An explicit manager over all of SBUF gives `NCC_INLA001`. Capping both attention and mlp at an explicit `SbufManager(0, 200 KiB)` compiles. | T005 |
-| The fork memoizes block-table index tiles in SBUF (`_ABT_CACHE`). The next layer's managers overwrite them. Without `reset_trace_state()` at the start of each layer, layer 2 onward does an out-of-bounds indirect DMA on device. | T006 |
-| The fork's in-kernel KV write takes `kv_cache_update_idx` of shape (B*HKV, 1), uint32: per-head rows into the cache viewed as `[pages*heads*page_size, d]` (the executor's derived `kv_rows`). | `staged.rs` DERIVED_INPUTS, T004 |
-| The attention block returns `(1, 4096)`. mlp needs `a.reshape((B, 1, H))`. | `step.py:decoder_layer` |
+| Mainline `attention_block_tkg` uses fixed DMA names (for example `qkv_w_sb_block_0`), and mainline mlp uses the fixed prefix `mlp_`. Two layers in one kernel give duplicate-name errors. The gpt_oss giga-kernel fork (`nkilib.models.gpt_oss.c128_giga_kernel`) names DMAs through `set_dma_name_scope`. | campaign TACTICS |
+| A compiler-allocated (auto) SBUF manager for attention next to mlp's fixed 200 KiB manager gives `NCC_EGCA111` at one layer. An explicit manager over all of SBUF gives `NCC_INLA001`. Capping both attention and mlp at an explicit `SbufManager(0, 200 KiB)` compiles. | campaign TACTICS |
+| The fork memoizes block-table index tiles in SBUF (`_ABT_CACHE`). The next layer's managers overwrite them. Without `reset_trace_state()` at the start of each layer, layer 2 onward does an out-of-bounds indirect DMA on device. | campaign TACTICS |
+| The fork's in-kernel KV write takes `kv_cache_update_idx` of shape (B*HKV, 1), uint32: per-head rows into the cache viewed as `[pages*heads*page_size, d]` (the executor's derived `kv_rows`). | `rust/usmith-serve/src/executor/staged.rs` DERIVED_INPUTS |
+| The attention block returns `(B, H)`. mlp needs `a.reshape((B, 1, H))`. | compile error |
 | For a 2048-token bucket the kernel prints `reducing block length 32->16` and halves its block length internally. | compile log |
-| In the fork, `_rearrange_indices_for_batched_dma` names its DMA `v_idx_deinterleave_store_g{G}_n{N}` with no per-call index. At a 64-token prefill chunk it runs more than once per layer, so the names collide. Wrap it only around the prefill trace. Never patch site-packages. | fork source; prefill commit ad7fade |
+| In the fork, `_rearrange_indices_for_batched_dma` names its DMA `v_idx_deinterleave_store_g{G}_n{N}` with no per-call index. At a 64-token prefill chunk it runs more than once per layer, so the names collide. Wrap it only around the prefill trace. Never patch site-packages. | fork source |
 
 ## Rules for agents on a shared host
 

@@ -124,7 +124,7 @@ def main(argv=None):
     at = sub.add_parser("attribute", help="profile rows -> per-node span, bytes and %% of roof vs floors")
     at.add_argument("campaign")
     at.add_argument("--profile-dir", required=True, help="neuron-explorer parquet directory")
-    at.add_argument("--map", required=True, help="module:dict of source file -> node, e.g. engines.qwen3_8b.profile_map:LAYER0")
+    at.add_argument("--map", required=True, help="module:dict of source file -> node, e.g. engines.<engine>.profile_map:LAYER0")
     at.add_argument("--phase", choices=["decode"], default="decode")
     at.add_argument("--bucket", type=int, default=1)
     at.add_argument("--kv-len", type=int, default=2048)
