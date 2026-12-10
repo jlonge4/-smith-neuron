@@ -131,3 +131,28 @@ Gap at TP1/B=1: 42.2 ms measured vs 23.8 ms floor (`usmith entitle --hardware tr
   cores (LNC1). vllm-neuron's TP4 default on Trn2 is LNC2, where 4 logical cores are 8 physical cores
   (the whole trn2.3xlarge). Should the baselines run at TP4 LNC1 on 4 physical cores, or should the
   engine get 8 physical cores (TP8 at LNC1) to match a TP4 LNC2 baseline?
+
+## 2026-12-10 end of session (trn2.3xlarge, LNC1)
+
+Prefill stage medians at the TP4 shard, 4 ranks on cores 0-3, 50 runs each (`nrt_time_tp`):
+
+| stage | C=1024 (us) | C=256 (us) | floor C=1024 (us) |
+|---|---|---|---|
+| A ln1+qkv | 443 | 242 | 190 |
+| B attention | 335 | 182 | 27 |
+| C o_proj+ln2 | 900 | 405 | ~135 |
+| D MLP | 2373 | 814 | 1013 |
+| layer | 4051 | 1643 | |
+
+Estimated 36-layer prefill: ~146 ms per 1024 chunk, ~560 ms for 3500 tokens (excludes prep, head, launch).
+Reference: vllm-neuron 0.24, TP4 at LNC2 (all 8 physical cores), TTFT p50 242 ms and TPOT p50 70.9 ms at
+3500 in, concurrency 1 (untuned, older SDK). Our LNC1 TP4 uses 4 of 8 physical cores.
+
+TP4 decode on device: output still wrong and nondeterministic across identical requests on a fresh
+server. Ruled out: exported weights (all equal HF exactly at layer 0), the manifest `ranks` field (the
+executor always ran all ranks; the agent's ranks commit is a no-op), state carried over between requests
+(first request already wrong), and an all-reduce race between HBM-pair cores (chained 8x all-reduce with
+rank-distinct inputs exact in 30/30 runs on cores 0-3 and 4-7). Ranks on cores 0,2,4,6 hang the collective.
+The TP4 simulation test never compared against a reference (rank agreement and nonzero only, zero
+inputs), so the layer was never validated. Next: 1-layer TP4 NEFF on device with real layer-0 weights,
+nonzero cache and position, against a NumPy reference; then decide LNC2 for the whole engine.
