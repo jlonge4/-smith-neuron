@@ -2,7 +2,7 @@
 
     python scripts/chat.py [--url http://127.0.0.1:8040] [--max-tokens 512]
 
-Replies stream token by token. Commands: /reset clears the history, /quit exits.
+Replies stream token by token and stop at end of turn (the server defaults ignore_eos to true for benchmarks). Commands: /reset clears the history, /quit exits.
 """
 
 import argparse
@@ -18,7 +18,7 @@ def prompt(hist):
 
 def stream(url, text, max_tokens):
     """Yield text pieces as the server produces them; returns (n_tokens, ttft_s, total_s) via StopIteration."""
-    body = json.dumps({"prompt": text, "max_tokens": max_tokens, "temperature": 0, "stream": True}).encode()
+    body = json.dumps({"prompt": text, "max_tokens": max_tokens, "temperature": 0, "stream": True, "ignore_eos": False}).encode()
     req = urllib.request.Request(f"{url}/v1/completions", data=body, headers={"Content-Type": "application/json"})
     t0, ttft, n = time.time(), None, 0
     with urllib.request.urlopen(req, timeout=900) as r:
