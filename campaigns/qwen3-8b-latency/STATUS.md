@@ -41,11 +41,23 @@ device; activations pass between NEFFs in shared device buffers.
 | v0 (reference program) | - | - | 6576 (spec roofs, trn3, kv 2048) | - | - |
 | v0 split, TP1 1 core (not the TP4 config) | 2026-12-09 | 49600 | 23826 (measured roof, LNC1) | 19.92 (median of 3; 19.92, 20.05, 19.90) | 51.4 (prefill one token per step) |
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
+| v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
+
+## Correctness checks (device against NumPy)
+| config | check | result |
+|---|---|---|
+| TP4 LNC1 decode | 1 layer, real layer-0 weights, nonzero cache and position | rel err 0.0061 on all 4 ranks, 3 identical runs |
+| TP4 LNC1 decode | 36 layers, greedy tokens | identical over 4 runs; same text as TP1 for "The capital of France is" |
+| TP4 LNC1 prefill | 1 layer, C=256 and C=1024 | out rel <= 0.0095, K/V rel <= 0.009, all ranks, 3 runs |
+| TP4 LNC1 prefill | 1 layer, 200 tokens front-padded into C=256 | next token 193 equals NumPy top-1 on all 4 ranks |
+| TP4 LNC1 prefill | 36 layers in the server | greedy text identical to one-token prefill; recall of a planted word at 146, 626 and 1346 prompt tokens |
+| TP8 LNC1 | any | not checked against NumPy yet (only 2-layer prefill timing, T018) |
+| any | logit gate vs fp32 CPU reference | fails (TP1 v0: top-1 agreement 0.824); not run at TP4 |
 
 ## Baselines (tuned)
 | engine | config | interactivity p90 | TTFT p90 | notes |
 |---|---|---|---|---|
-| vllm-neuron | - | - | - | |
+| vllm-neuron 0.24 | TP4 LNC2 (8 physical cores), ISL 3500 | TPOT 70.9 ms | 242 ms | reported by the human; tuning, OSL and run count not recorded here, so not yet a like-for-like comparison |
 | sglang-neuron | - | - | - | |
 
 ## Plan

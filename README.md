@@ -17,53 +17,39 @@ sglang-neuron (`campaigns/qwen3-8b-latency/GOAL.md`).
 
 ## Status
 
-Measured on one trn2.3xlarge, Qwen3-8B, batch 1, at LNC1. The whole forward pass runs on device and is
-served by the Rust engine over its OpenAI-compatible API.
+Qwen3-8B bf16, batch 1, one trn2.3xlarge, LNC1. The whole forward pass runs on device, served by the
+Rust engine over its OpenAI-compatible API. Raw results: `campaigns/qwen3-8b-latency/bench/`; details,
+correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; everything tried: `TACTICS.md`.
 
-### TP4 (4 NeuronCores), current
+### Decode (one token, 2048-token context)
 
-| | measured | notes |
-|---|---|---|
-| decode step (36 layers in one NEFF) | 18.3 ms exec p50 | floor 5.93 ms (`usmith entitle --tp 4`) |
-| prefill, 1024 tokens (36 layers in one NEFF) | 88.9 ms | kernel time, median of 10 |
-| prefill, 256 tokens | 25.7 ms | kernel time; 32.3 ms step in the server |
-| TTFT, 201-token prompt | 0.033 s | was 3.71 s with one token per step |
-| `usmith bench` ISL 1024 / OSL 512, concurrency 1 | 54.3 tok/s interactivity p90 (18.4 ms/token), TTFT p90 0.106 s | one 304 s run, 32 requests (`campaigns/qwen3-8b-latency/bench/tp4_lnc1_isl1024_osl512.jsonl`) |
+| config | NEFFs per token | step time | floor (`usmith entitle`) |
+|---|---|---|---|
+| TP4, 4 cores, 36 layers in one NEFF | 3 | 18.3 ms | 5.93 ms |
+| TP1, 1 core, 36 layers in one NEFF | 3 | 42.2 ms | 23.8 ms |
+| TP1, 1 core, one NEFF per attention / MLP | 74 | 49.6 ms | 23.8 ms |
 
-Decode is 2.3x faster than TP1. Greedy output matches the one-token-per-step path ("The capital of France is" -> " Paris. The capital of
-Italy is Rome. ...").
-For reference, vllm-neuron 0.24 at TP4, LNC2 (8 physical cores) measured TPOT 70.9 ms and TTFT 242 ms
-at 3500 input tokens: usmith decode is 3.9x faster on half the physical cores. The 3500-token TTFT
-comparison needs the 4096-token context build (`USMITH_TP4_CONTEXT=4096`), in progress.
+### Prefill (TP4, one NEFF per bucket, kernel time, median of 10)
 
-How TP4 works at LNC1: at LNC1 an `nl.shared_hbm` tensor is one buffer shared by the two cores of an
-HBM pair, and nkilib keeps intermediates there, so the engine traces nkilib calls with `shared_hbm`
-mapped to private HBM (`_private_shared_hbm`, `engines/qwen3_8b/kernels/step.py`). Prefill is one NEFF
-per chunk bucket (`engines/qwen3_8b/kernels/prefill_tp4.py`): embedding gather, 36 x [qkv_cte,
-attention_cte, o_proj, all-reduce, mlp_cte, all-reduce], and the head on the last row. It writes the
-same resident KV cache that decode reads.
+| prompt bucket | time |
+|---|---|
+| 256 tokens | 25.7 ms |
+| 1024 tokens | 88.9 ms |
+| 3584 / 4096 tokens | compiling (4096-token context build) |
 
-### TP1 (1 NeuronCore), earlier
+### End to end (`usmith bench`, ISL 1024 / OSL 512, concurrency 1)
 
-| engine version | NEFFs per token | decode step | interactivity p90 (ISL 1024 / OSL 512) | TTFT p90 |
+| config | interactivity p90 | time per token | TTFT p90 | runs |
 |---|---|---|---|---|
-| v1: all 36 layers in one NEFF | 3 | 42.2 ms | 22.8 tok/s | 44.8 s |
-| v0: one NEFF per attention / MLP | 74 | 49.6 ms | 19.9 tok/s | 51.4 s |
-| floor at the measured HBM roof (648 GB/s copy kernel, `usmith entitle`) | | 23.8 ms | | |
+| TP4, 4 cores | 54.3 tok/s | 18.4 ms | 0.106 s | 1 (304 s, 32 requests) |
+| TP1, 1 core (prefill one token per step) | 22.8 tok/s | 43.9 ms | 44.8 s | 2 |
 
-Raw results: `campaigns/qwen3-8b-latency/bench/`. Details and the ranked list of next steps:
-`campaigns/qwen3-8b-latency/STATUS.md`. Everything tried, kept or dropped: `TACTICS.md` there.
+Baselines are not measured here yet. A vllm-neuron 0.24 run at TP4 LNC2 reported TPOT 70.9 ms and TTFT
+242 ms at 3500 input tokens; that is a different input length and core count, so it is not a
+comparison yet.
 
-Not done yet:
-* **Benchmark at TP4:** `usmith bench` against vllm-neuron at 3500 input tokens. This needs a context
-  longer than 2048 and attention over earlier chunks (prompts up to 2048 run as one chunk today).
-* **Correctness gate:** the logit gate against the fp32 CPU reference does not pass yet (TP1 run:
-  top-1 agreement 0.82).
-* **Kernel efficiency:** decode runs at about 3x its TP4 floor; the MLP is the largest gap (TACTICS T014).
-* **TP8 and LNC2:** TP8 at LNC1 prefill is 1.5x faster than TP4 at 1024 tokens (2-layer timing); not
-  verified or wired.
-* **Generation from the step graph:** the device kernels are written in `engines/qwen3_8b/`;
-  `usmith lower` (step graph -> one NKI step kernel) is not used on device yet.
+Not done yet: 3500-token benchmark (4096-token context build in progress), TP8, the logit gate against
+the fp32 reference, and the decode MLP gap (TACTICS T014).
 
 ## How a decode step runs on device
 
@@ -121,7 +107,7 @@ TP4 (4 NeuronCores):
 ```bash
 export NEURON_LOGICAL_NC_CONFIG=1 NKI_LNC1_SHARED_HBM=1
 python -m engines.qwen3_8b.device build-tp4 --model-path /path/to/Qwen3-8B -o /dev/shm/qwen3_tp4
-for c in 256 1024 2048; do d=/dev/shm/qwen3_tp4/neff/prefill_$c; mkdir -p $d
+for c in 256 1024 2048; do d=/dev/shm/qwen3_tp4/neff/prefill_$c; mkdir -p $d  # USMITH_TP4_CONTEXT=4096 adds 3584 4096
   NKI_ARTIFACTS_DIR=$d python -m engines.qwen3_8b.device compile-prefill-tp4 $c $d; done
 python -m engines.qwen3_8b.device add-prefill-tp4 /dev/shm/qwen3_tp4/manifest.json
 NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 NEURON_RT_VISIBLE_CORES=0-3 rust/usmith-serve/target/release/usmith-serve \
