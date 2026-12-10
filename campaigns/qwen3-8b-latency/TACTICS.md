@@ -143,3 +143,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: each collective NEFF launch measured 0.4 to 0.6 ms over its device time (1-layer 683 timed vs 281 device; 36-layer 9053 vs 8465); two launches removed
 - lesson: Predicted 0.8 to 1.0 ms from the timed-vs-device gap, measured 0.87 ms. prep runs under _private_shared_hbm inside the fused kernel so the two ranks of an HBM pair do not share its outputs. Compile 2 minutes. Logit gate and recall unchanged. The remaining gap between server step (9.43 ms) and layer device time (8.47 ms) is head_tp plus one launch.
 - evidence: `bench/tp8_fused_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 105.69, TTFT p90 0.215 s`, `bench/tp8_fused_lnc1_ctx4096_isl3500_stats.json: decode exec p50 9432 us over 31435 steps`, `logit gate forced 0.9922, free 3/4; recall 2007/3006/3492`
+
+## T025 [between] TP8 all-reduces on SBUF tiles instead of private-HBM staging plus shared-HBM destination -- **kept**
+- when: 2026-12-10T23:57:23+00:00, commit `b4cf6de`
+- decode step ms (TP8, 4096 context): 9.43 -> 9.19 (-2.5%)
+- entitlement: 72 all-reduces per step; each HBM path had a private-HBM store before and a shared-to-private copy after (8 KB each)
+- lesson: Per collective the SBUF path is slower (1-layer: 33.0 vs 29.8 us after attention, 12.2 vs 9.4 after MLP) but it drops two HBM copies and their waits: 1-layer device 288 -> 281 us; step NEFF 9475 -> 9273 us timed (2 x 30 runs); server 9.43 -> 9.19 ms. Gates unchanged.
+- evidence: `bench/tp8_arsbuf_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 107.22, TTFT p90 0.215 s`, `bench/tp8_arsbuf_lnc1_ctx4096_isl3500_stats.json: decode exec p50 9188 us over 31946 steps`, `logit gate forced 0.9922; recall 2007/3006/3492`

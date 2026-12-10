@@ -25,6 +25,7 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 
 | config | NEFFs per token | step time | floor (`usmith entitle`) |
 |---|---|---|---|
+| TP8, 8 cores, whole step in one NEFF, vocab-sharded head, SBUF all-reduce, 4096-token context | 1 | 9.19 ms | 2.98 ms |
 | TP8, 8 cores, whole step in one NEFF, vocab-sharded head, 4096-token context | 1 | 9.43 ms | 2.98 ms |
 | TP8, 8 cores, 36 layers in one NEFF, vocab-sharded head, 4096-token context | 3 | 10.3 ms | 2.98 ms |
 | TP8, 8 cores, same with every rank reading the full lm_head | 3 | 13.8 ms | 2.98 ms |
@@ -67,12 +68,14 @@ concurrency 8 includes queueing: prefills run one request at a time and pause de
 | engine | config | time per output token p50 | TTFT p50 |
 |---|---|---|---|
 | vllm-neuron 0.24 | TP4, LNC2 (8 physical cores), older SDK | 70.9 ms | 242 ms |
-| usmith | TP8, LNC1 (8 physical cores), 4096-token context, one NEFF per step, OSL 512 | 9.43 ms (105.8 tok/s) | 215 ms |
+| usmith | TP8, LNC1 (8 physical cores), 4096-token context, one NEFF per step, SBUF all-reduce, OSL 512 | 9.19 ms (108.2 tok/s) | 215 ms |
+| usmith | TP8, LNC1, one NEFF per step | 9.43 ms (105.8 tok/s) | 215 ms |
 | usmith | TP8, LNC1, same with three NEFFs per step | 10.3 ms (96.7 tok/s) | 215 ms |
 | usmith | TP8, LNC1, same with the replicated head | 13.8 ms (72.3 tok/s) | 216 ms |
 | usmith | TP4, LNC1 (4 physical cores), 4096-token context, OSL 512 | 18.8 ms (53.1 tok/s) | 368 ms |
 
-usmith rows: one ~300 s `usmith bench` run each (one NEFF per step: 60 requests,
+usmith rows: one ~300 s `usmith bench` run each (SBUF all-reduce: 61 requests,
+`bench/tp8_arsbuf_lnc1_ctx4096_isl3500_osl512.jsonl`; one NEFF per step: 60,
 `bench/tp8_fused_lnc1_ctx4096_isl3500_osl512.jsonl`; three NEFFs: 55,
 `bench/tp8_headtp_lnc1_ctx4096_isl3500_osl512.jsonl`; TP8: 42; TP4: 31;
 `bench/tp{8,4}_lnc1_ctx4096_isl3500_osl512.jsonl`). On both, a recall prompt returns a word planted at
