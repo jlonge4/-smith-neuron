@@ -117,18 +117,24 @@ def _write_resident(out: Path, weights: dict, dtypes: dict, state: dict) -> list
 
 
 def export_staged(out_dir, weights: dict, dtypes: dict, state: dict, neffs: dict, calls: list, layout: dict,
-                  paged_kv: dict | None = None, buckets=(1,), vocab=None, eos_id=None, tokenizer=None) -> dict:
-    """TP1 multi-NEFF manifest: one decode program per bucket (``calls``); prefill buckets run the
-    same calls one token per step (``same_as``). ``weights``: name -> array (written in
-    ``dtypes[name]``); ``state``: name -> (shape, dtype), allocated zeroed by the engine."""
+                  paged_kv: dict | None = None, buckets=(1,), vocab=None, eos_id=None, tokenizer=None,
+                  prefill_calls: list | None = None) -> dict:
+    """TP1 multi-NEFF manifest: one decode program per bucket (``calls``); prefill buckets use
+    ``prefill_calls`` if provided, otherwise fall back to ``same_as decode`` (one token per step).
+    ``weights``: name -> array (written in ``dtypes[name]``); ``state``: name -> (shape, dtype),
+    allocated zeroed by the engine."""
     out = Path(out_dir)
-    calls_used = {c["neff"] for c in calls}
+    all_calls = calls + (prefill_calls or [])
+    calls_used = {c["neff"] for c in all_calls}
     if calls_used - set(neffs):
         raise KeyError(f"calls use NEFFs with no path: {sorted(calls_used - set(neffs))}")
     progs = {}
     for b in buckets:
         progs[f"decode:{b}"] = {"calls": calls, **({"paged_kv": paged_kv} if paged_kv else {})}
-        progs[f"prefill:{b}"] = {"same_as": f"decode:{b}"}
+        if prefill_calls is not None:
+            progs[f"prefill:{b}"] = {"calls": prefill_calls, **({"paged_kv": paged_kv} if paged_kv else {})}
+        else:
+            progs[f"prefill:{b}"] = {"same_as": f"decode:{b}"}
     manifest = {"tp": 1, "layout": {"tp": 1, **layout}, "decode_buckets": list(buckets),
                 "prefill_buckets": list(buckets), "vocab": vocab, "eos_id": eos_id, "tokenizer": tokenizer,
                 "neffs": neffs, "programs": progs, "resident": _write_resident(out, weights, dtypes, state)}
