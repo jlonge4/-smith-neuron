@@ -6,6 +6,7 @@ import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
+import nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention_block_tkg as _ga_mod
 from nkilib.core.max.cascaded_max import cascaded_max
 from nkilib.core.mlp import mlp as M
 from nkilib.core.qkv import qkv as Q
@@ -22,7 +23,6 @@ from nkilib.models.gpt_oss.c128_giga_kernel.experimental.trace_caches import (
 from nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer import (
     attention_block_tkg as GA,
 )
-import nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention_block_tkg as _ga_mod
 
 
 @contextmanager

@@ -17,8 +17,31 @@ sglang-neuron (`campaigns/qwen3-8b-latency/GOAL.md`).
 
 ## Status
 
-Measured on one trn2.3xlarge, Qwen3-8B, TP1, batch 1, one NeuronCore at LNC1. The whole forward pass
-runs on device and is served by the Rust engine over its OpenAI-compatible API.
+Measured on one trn2.3xlarge, Qwen3-8B, batch 1, at LNC1. The whole forward pass runs on device and is
+served by the Rust engine over its OpenAI-compatible API.
+
+### TP4 (4 NeuronCores), current
+
+| | measured | notes |
+|---|---|---|
+| decode step (36 layers in one NEFF) | 18.3 ms exec p50 | floor 5.93 ms (`usmith entitle --tp 4`) |
+| prefill, 1024 tokens (36 layers in one NEFF) | 88.9 ms | kernel time, median of 10 |
+| prefill, 256 tokens | 25.7 ms | kernel time; 32.3 ms step in the server |
+| TTFT, 201-token prompt | 0.033 s | was 3.71 s with one token per step |
+
+Decode is 2.3x faster than TP1. Greedy output matches the one-token-per-step path ("The capital of France is" -> " Paris. The capital of
+Italy is Rome. ..."). These are kernel times and server step times, not `usmith bench` results yet.
+For reference, vllm-neuron 0.24 at TP4, LNC2 (8 physical cores) measured TPOT 70.9 ms and TTFT 242 ms
+at 3500 input tokens; the matching `usmith bench` run is next.
+
+How TP4 works at LNC1: at LNC1 an `nl.shared_hbm` tensor is one buffer shared by the two cores of an
+HBM pair, and nkilib keeps intermediates there, so the engine traces nkilib calls with `shared_hbm`
+mapped to private HBM (`_private_shared_hbm`, `engines/qwen3_8b/kernels/step.py`). Prefill is one NEFF
+per chunk bucket (`engines/qwen3_8b/kernels/prefill_tp4.py`): embedding gather, 36 x [qkv_cte,
+attention_cte, o_proj, all-reduce, mlp_cte, all-reduce], and the head on the last row. It writes the
+same resident KV cache that decode reads.
+
+### TP1 (1 NeuronCore), earlier
 
 | engine version | NEFFs per token | decode step | interactivity p90 (ISL 1024 / OSL 512) | TTFT p90 |
 |---|---|---|---|---|
@@ -26,18 +49,18 @@ runs on device and is served by the Rust engine over its OpenAI-compatible API.
 | v0: one NEFF per attention / MLP | 74 | 49.6 ms | 19.9 tok/s | 51.4 s |
 | floor at the measured HBM roof (648 GB/s copy kernel, `usmith entitle`) | | 23.8 ms | | |
 
-Greedy output is coherent ("The capital of France is" -> " Paris. The capital of Italy is Rome. ...").
 Raw results: `campaigns/qwen3-8b-latency/bench/`. Details and the ranked list of next steps:
 `campaigns/qwen3-8b-latency/STATUS.md`. Everything tried, kept or dropped: `TACTICS.md` there.
 
 Not done yet:
-* **Correctness gate:** the logit gate against the fp32 CPU reference does not pass (top-1 agreement
-  0.82; the gate requires identical greedy tokens for 64 steps and 99% agreement).
-* **TP4:** the campaign's budget is 4 NeuronCores; everything above uses one.
-* **Prefill:** prompts run one token per step, which is why TTFT is ~45 s.
-* **Kernel efficiency:** the step runs at ~55% of the measured HBM roof.
-* **Baselines:** vllm-neuron and sglang-neuron are not benchmarked yet, so there is no comparison.
-* **Generation from the step graph:** the device kernels are written in `engines/qwen3_8b/device.py`;
+* **Benchmark at TP4:** `usmith bench` against vllm-neuron at 3500 input tokens. This needs a context
+  longer than 2048 and attention over earlier chunks (prompts up to 2048 run as one chunk today).
+* **Correctness gate:** the logit gate against the fp32 CPU reference does not pass yet (TP1 run:
+  top-1 agreement 0.82).
+* **Kernel efficiency:** decode runs at about 3x its TP4 floor; the MLP is the largest gap (TACTICS T014).
+* **TP8 and LNC2:** TP8 at LNC1 prefill is 1.5x faster than TP4 at 1024 tokens (2-layer timing); not
+  verified or wired.
+* **Generation from the step graph:** the device kernels are written in `engines/qwen3_8b/`;
   `usmith lower` (step graph -> one NKI step kernel) is not used on device yet.
 
 ## How a decode step runs on device
@@ -89,6 +112,18 @@ curl -s 127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
     -d '{"prompt": "The capital of France is", "max_tokens": 24, "temperature": 0}'
 usmith bench --url http://127.0.0.1:8000 --label usmith --cores 1 --concurrency 1 --isl 1024 --osl 512 --duration 300
 python scripts/logit_gate.py --campaign campaigns/qwen3-8b-latency --url http://127.0.0.1:8000
+```
+
+TP4 (4 NeuronCores):
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=1 NKI_LNC1_SHARED_HBM=1
+python -m engines.qwen3_8b.device build-tp4 --model-path /path/to/Qwen3-8B -o /dev/shm/qwen3_tp4
+for c in 256 1024 2048; do d=/dev/shm/qwen3_tp4/neff/prefill_$c; mkdir -p $d
+  NKI_ARTIFACTS_DIR=$d python -m engines.qwen3_8b.device compile-prefill-tp4 $c $d; done
+python -m engines.qwen3_8b.device add-prefill-tp4 /dev/shm/qwen3_tp4/manifest.json
+NEURON_RT_ROOT_COMM_ID=127.0.0.1:62182 NEURON_RT_VISIBLE_CORES=0-3 rust/usmith-serve/target/release/usmith-serve \
+    --executor nrt --manifest /dev/shm/qwen3_tp4/manifest.json --port 8000
 ```
 
 The server binds 127.0.0.1 only and has no authentication. To reach it from another machine, use an

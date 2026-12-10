@@ -47,7 +47,7 @@ def _prefill_trace_patches():
     1 KiB less. nl.ndarray gets the per-layer name prefix (CTE kernels create unprefixed SBUF managers)."""
     budget = _mcb.MAX_AVAILABLE_SBUF_SIZE
     _mcb.MAX_AVAILABLE_SBUF_SIZE = budget - 1024
-    nl.ndarray = _scoped_ndarray
+    nl.ndarray = _scoped_ndarray  # ty: ignore[invalid-assignment]
     try:
         yield
     finally:
@@ -310,7 +310,7 @@ def forward(
     v_caches,
 ):
     """One prefill chunk through all layers; returns the next token. Caches are updated in place."""
-    group = ncc.ReplicaGroup([list(range(TP))])
+    group = ncc.ReplicaGroup([list(range(TP))])  # ty: ignore[too-many-positional-arguments]
     h, cp, sp = embed_and_rope(tokens, positions, embed, cos_table, sin_table)
     bounds = attention_bounds(positions_f32)
     with _prefill_trace_patches():

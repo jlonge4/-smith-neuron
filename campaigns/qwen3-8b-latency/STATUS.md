@@ -177,3 +177,21 @@ of a pair overwrote each other. Fix: trace those calls with `shared_hbm` mapped 
 Measured on trn2.3xlarge, TP4 at LNC1 (cores 0-3), 36-layer single NEFF: greedy tokens coherent and
 identical over 4 repeats; decode step exec p50 18.3 ms, against 42.2 ms at TP1 and a 5.93 ms floor. Prefill still runs
 one token per step through the decode NEFF. Benchmark JSON not captured yet.
+
+## 2026-12-10 TP4 prefill works (merged into rust-serving-engine)
+
+One NEFF per prefill bucket (`engines/qwen3_8b/kernels/prefill_tp4.py`; `device compile-prefill-tp4`,
+`device add-prefill-tp4`). Buckets 256, 1024, 2048: every prompt that fits the 2048-token context runs
+as one chunk, so no prior-chunk attention is needed yet. Front padding is handled with attention_cte
+bounds computed on device. TACTICS T015 to T018.
+
+Measured on trn2.3xlarge, TP4 at LNC1: 36-layer prefill 88.9 ms at C=1024, 25.7 ms at C=256 (kernel,
+median of 10); server prefill step p50 32.3 ms at C=256; TTFT for a 201-token prompt 0.033 s (was 3.71 s);
+greedy text identical to the one-token path. Decode unchanged at 18.3 ms. No benchmark JSON yet.
+
+Next:
+1. Serve with all three buckets; `usmith bench` 3 repeats at ISL 1024 / OSL 512 and at 3500 in.
+2. 3500 in: grow the context past 2048 (MAX_PAGES_TP4, decode block tables), add attention over earlier
+   chunks (attention_cte k_prior/v_prior gathered from the paged cache).
+3. TP8 at LNC1: verify the layer against NumPy, time decode; pick TP4 or TP8 for the benchmark.
+4. Generation runs past the end of a chat reply in some prompts: compare with the HF reference.

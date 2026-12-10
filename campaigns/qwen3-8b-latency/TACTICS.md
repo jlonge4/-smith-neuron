@@ -77,3 +77,27 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: 116 us at 648 GB/s (75.5 MB per rank, usmith entitle --tp 4)
 - lesson: This design issued 1536 DMAs of 32 KB; at about 2 us per DMA that is about 3 ms, which matches the 3465 us measured. nkilib's MLP at the same shard measures 445 us = 170 GB/s = 26% of the roof, so the TP4 MLP gap is large (329 us per layer, about 12 ms per step) and an engine-owned MLP stays the top TP4 direction; it needs DMAs of at least the size nkilib uses (about 128 KB) across several queues. The throttle check from the brief was not reported.
 - evidence: `probe6 core 2: owned_bench/kernel.neff 3465 us median, nkilib_bench/kernel.neff 445 us median`
+
+## T015 [deployment] TP4 at LNC1: trace nkilib calls with shared_hbm mapped to private hbm (_private_shared_hbm) -- **kept**
+- when: 2026-12-10T16:53:19+00:00, commit `681c263`
+- decode step ms (36-layer TP4 NEFF): 42.2 -> 18.3 (-56.6%)
+- entitlement: 5.93 ms floor at TP4 (usmith entitle --tp 4)
+- lesson: At LNC1 an nl.shared_hbm tensor is one buffer for both cores of an HBM pair (0-1, 2-3); nkilib keeps intermediates there, so paired ranks overwrote each other (nondeterministic tokens, stray token 0 from the head). Found with a 1-layer per-rank device runner against NumPy; inputs passed to wrapped calls must be private-HBM copies.
+- evidence: `1-layer TP4 decode rel err 0.0061 on all ranks, 3 identical runs`, `36-layer greedy tokens identical over 4 runs`
+
+## T016 [kernel] TP4 prefill: one NEFF per chunk bucket (embed gather, 36 x [qkv_cte, attention_cte, o_proj, all-reduce, mlp_cte, all-reduce], last-row head) -- **kept**
+- when: 2026-12-10T16:53:19+00:00, commit `681c263`
+- TTFT s, 201-token prompt: 3.71 -> 0.033 (-99.1%)
+- lesson: 36 layers: 88.9 ms at C=1024, 25.7 ms at C=256 (kernel time, median of 10). Needed: mlp_cte budget 1 KiB lower (it reserves one identity, attention_cte adds an f32 one that lands past SBUF); K/V written by indirect DMA into decode's [page, head, slot, D] layout (qkv_cte writes slot-major); QKNormConfig on qk_norm_pre_rope (gammas alone are ignored); per-layer nl.ndarray name prefix; attention bounds for the engine's front padding, which require scale 1.0 so Q carries 1/sqrt(D).
+- evidence: `1-layer C=256/1024 vs NumPy: out rel <= 0.0095, K/V rel <= 0.009, 3 runs, all ranks`, `front-padded 200-in-256 test: next token equals NumPy top-1 on all ranks`, `server: identical greedy text vs one-token prefill`
+
+## T017 [kernel] qkv_cte BNSd output layout with in-kernel block KV write for prefill -- **dropped**
+- when: 2026-12-10T16:53:20+00:00
+- lesson: BNSd writes only Q, and its Q did not match any layout or norm variant tested (rel ~1.4); its KV write is slot-major, not decode's head-major layout. BSD output plus an engine split is exact.
+- evidence: `device dump of q_heads vs NumPy: rel 1.46 (BNSd), 0.0064 (BSD)`
+
+## T018 [deployment] TP8 at LNC1 for prefill (2 layers in one NEFF, timing only) -- **inconclusive**
+- when: 2026-12-10T16:53:20+00:00
+- prefill ms per layer, C=1024: 2.65 -> 1.78 (-32.8%)
+- lesson: 1.5x faster than TP4 at C=1024, no faster at C=256 (0.72 ms: 8-rank all-reduces cancel the extra compute). Not checked against NumPy; TP8 decode not measured.
+- evidence: `nrt_time_tp 20 runs, cores 0-7`
