@@ -34,7 +34,7 @@ MAX_POS = PAGE * MAX_PAGES
 SBUF_KIB = 200  # explicit SBUF manager size for attention and MLP inside the all-layers kernel
 PARTS = {"split": ("prep", "attn", "mlp", "head"), "mega": ("prep", "layers", "head"),
          "tp4": ("prep", "layers_tp4", "head"),
-         "tp4_split": ("prep", "layers_tp4_1L", "head")}
+         "tp4_split": ("prep", "layers_tp4_1L", "head")}  # head becomes HEAD_PART in the TP builds
 LAYER_WEIGHTS = ("ln1", "wqkv", "q_norm", "k_norm", "wo", "ln2", "w_gate", "w_up", "w_down")
 
 # Tensor-parallel degree of the multi-core build: USMITH_TP (default 4; 8 at LNC1 uses every core of a
@@ -43,6 +43,10 @@ LAYER_WEIGHTS = ("ln1", "wqkv", "q_norm", "k_norm", "wo", "ln2", "w_gate", "w_up
 TP4 = int(os.environ.get("USMITH_TP", "4"))
 HQ_PER_RANK = HQ // TP4
 HKV_PER_RANK = HKV // TP4
+# USMITH_HEAD_TP=1: multi-core builds use head_tp (each rank reads V/TP lm_head columns, then all-gather of
+# per-rank (max, index)) instead of every rank reading the full lm_head. Read at import like USMITH_TP.
+HEAD_TP = TP4 > 1 and os.environ.get("USMITH_HEAD_TP", "0") == "1"
+HEAD_PART = "head_tp" if HEAD_TP else "head"
 
 # TP4 KV-cache layout: attention_block_tkg auto-halves block_length from 32 to 16 at this
 # context budget, so we use PAGE=16 from the start to keep the host and NEFF in sync.
@@ -73,6 +77,7 @@ def example_args(part, max_pos=MAX_POS):
         "mlp": [z((B, 1, H), bt), z((B, H), bt), z((1, H), bt), z((H, F), bt), z((H, F), bt), z((F, H), bt),
                 z((D, B, HKV, 1), bt), z((B, HKV, 1, D), bt), z(B * HKV, np.int32), cache, cache.copy()],
         "head": [z((B, H), bt), z((1, H), bt), z((H, V), bt)],
+        "head_tp": [z((B, H), bt), z((1, H), bt), z((H, V // TP4), bt), z((B, 1), np.float32)],
         "layers": [z((B, H), bt), z((B, 1), np.float32), z((D // 2, B), bt), z((D // 2, B), bt),
                    z((B, HKV, MAX_PAGES), np.int32), z((1, B, HQ, 1), np.uint8), z((B * HKV, 1), np.uint32),
                    z((LAYERS, 1, H), bt), z((LAYERS, H, (HQ + 2 * HKV) * D), bt), z((LAYERS, 1, D), bt),
@@ -232,7 +237,11 @@ def shard_weights(weights: dict, rank: int, tp: int = TP4) -> dict:
             start, end = r * hq, (r + 1) * hq
             out[name] = arr[..., start:end, :]
         else:
-            out[name] = arr  # replicated: ln1, q_norm, k_norm, ln2, embed, etc.
+            out[name] = arr  # replicated: ln1, q_norm, k_norm, ln2, embed, lm_head (prefill), etc.
+        if name == "lm_head" and HEAD_TP:
+            vr = arr.shape[-1] // tp
+            out["lm_head_shard"] = np.ascontiguousarray(arr[..., r * vr:(r + 1) * vr])
+            out["vocab_base"] = np.full((B, 1), r * vr, np.float32)
     return out
 
 
@@ -365,7 +374,7 @@ def calls_mega_tp4():
                                             "output_0": "x1",
                                             **{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS)
                                                for c in ("k_cache", "v_cache")}}},
-            {"neff": "head", "ranks": TP4, "bind": {"x": "x1", "output_0": "next_tokens"}}]
+            {"neff": HEAD_PART, "ranks": TP4, "bind": {"x": "x1", "output_0": "next_tokens"}}]
 
 
 def build_tp4(model_path, out, reuse_neffs=False):
@@ -378,7 +387,7 @@ def build_tp4(model_path, out, reuse_neffs=False):
     """
     from usmith.runtime.export import export_staged
     out = Path(out)
-    parts = PARTS["tp4"]  # ("prep", "layers_tp4", "head")
+    parts = (*PARTS["tp4"][:2], HEAD_PART)  # ("prep", "layers_tp4", head)
     procs = []
     for part in parts:
         d = out / "neff" / part
@@ -405,7 +414,7 @@ def build_tp4(model_path, out, reuse_neffs=False):
     del per
     # Per-rank weight dicts (each rank gets its shard, global weights are replicated).
     weights_by_rank = [shard_weights(stacked, r) for r in range(TP4)]
-    dtypes = {k: ("uint8" if k == "mask" else "bf16") for k in stacked}
+    dtypes = {k: {"mask": "uint8", "vocab_base": "fp32"}.get(k, "bf16") for k in weights_by_rank[0]}
     # KV cache: HKV_PER_RANK heads per rank (2 KV heads, allocated zeroed).
     # TP4 KV cache uses PAGE_TP4=16 to match the NEFF's auto-reduced block_length.
     state = {f"l{i}.{c}": ((NUM_PAGES_TP4, HKV_PER_RANK, PAGE_TP4, D), "bf16")
@@ -452,7 +461,7 @@ def calls_split_tp4():
             "v_cache_0": f"l{i}.v_cache",
             "output_0": xo,
         }})
-    out.append({"neff": "head", "ranks": TP4, "bind": {"x": f"x{LAYERS % 2}", "output_0": "next_tokens"}})
+    out.append({"neff": HEAD_PART, "ranks": TP4, "bind": {"x": f"x{LAYERS % 2}", "output_0": "next_tokens"}})
     return out
 
 
@@ -466,7 +475,7 @@ def build_split_tp4(model_path, out, reuse_neffs=False):
     """
     from usmith.runtime.export import export_staged
     out = Path(out)
-    parts = PARTS["tp4_split"]  # ("prep", "layers_tp4_1L", "head")
+    parts = (*PARTS["tp4_split"][:2], HEAD_PART)  # ("prep", "layers_tp4_1L", head)
     procs = []
     for part in parts:
         d = out / "neff" / part
@@ -506,7 +515,7 @@ def build_split_tp4(model_path, out, reuse_neffs=False):
             sharded_i = shard_weights(layer_i, r)
             rw.update({f"l{i}.{k}": v for k, v in sharded_i.items()})
         extra_rank_weights.append(rw)
-    dtypes = {k: ("uint8" if k == "mask" else "bf16") for k in weights}
+    dtypes = {k: {"mask": "uint8", "vocab_base": "fp32"}.get(k, "bf16") for k in weights}
     # KV state: per-layer, HKV_PER_RANK heads, PAGE_TP4-sized pages.
     state = {f"l{i}.{c}": ((NUM_PAGES_TP4, HKV_PER_RANK, PAGE_TP4, D), "bf16")
              for i in range(LAYERS) for c in ("k_cache", "v_cache")}
@@ -649,7 +658,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("compile")
-    c.add_argument("part", choices=sorted({p for ps in PARTS.values() for p in ps}))
+    c.add_argument("part", choices=sorted({"head_tp", *(p for ps in PARTS.values() for p in ps)}))
     c.add_argument("out")
     c.add_argument("--tp", type=int, default=1, help="TP degree (use 4 for TP4 build)")
     b = sub.add_parser("build")

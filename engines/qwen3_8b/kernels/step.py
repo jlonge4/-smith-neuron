@@ -83,6 +83,7 @@ from engines.qwen3_8b.device import (
     NUM_PAGES,
     PAGE,
     SBUF_KIB,
+    TP4,
     B,
     D,
     H,
@@ -160,6 +161,47 @@ def head(x, norm, lm_head):
         _vals, idx = cascaded_max(logits.reshape((B, V)))
     out = nl.ndarray(idx.shape, dtype=idx.dtype, buffer=nl.shared_hbm)
     nl.store(out, value=nl.load(idx))
+    return out
+
+
+HEAD_BIG = float(1 << 24)  # above any vocab index; float32 holds every index below it exactly
+
+
+@nki.jit
+def head_tp(x, norm, lm_head_shard, vocab_base):
+    """Vocab-sharded head. Each rank scores only its V/TP columns of lm_head (155 MB at TP8 instead of
+    the full 1.24 GB), then the ranks all-gather (max, global index) and every rank picks the global
+    argmax, lowest index on ties. vocab_base is [B, 1] float32 filled with rank * V/TP."""
+    vr, tp = lm_head_shard.shape[1], TP4
+    group = ncc.ReplicaGroup([list(range(tp))])
+    xp = nl.ndarray((B, H), dtype=x.dtype, buffer=nl.hbm, name="head_x")
+    nl.store(xp, value=nl.load(x.reshape((B, H))))
+    with _private_shared_hbm():
+        logits = Q.qkv(xp.reshape((B, 1, H)), lm_head_shard, fused_norm_type=Q.NormType.RMS_NORM,
+                       gamma_norm_weights=norm, norm_eps=EPS)
+        vals, idx = cascaded_max(logits.reshape((B, vr)))
+    v = nl.copy(nl.load(vals.reshape((B, 1))), dtype=nl.float32)
+    gi = nl.add(nl.copy(nl.load(idx.reshape((B, 1))), dtype=nl.float32), nl.load(vocab_base))
+    pk = nl.ndarray((B, 2), dtype=nl.float32, buffer=nl.hbm, name="head_pk")
+    nisa.dma_copy(dst=pk.ap(pattern=[[2, B], [1, 1]], offset=0), src=v)
+    nisa.dma_copy(dst=pk.ap(pattern=[[2, B], [1, 1]], offset=1), src=gi)
+    g = nl.ndarray((tp * B, 2), dtype=nl.float32, buffer=nl.shared_hbm, name="head_g")
+    ncc.all_gather(srcs=[pk], dsts=[g], replica_group=group, collective_dim=0)
+    gv = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_gv")
+    gx = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_gx")
+    nisa.dma_copy(dst=gv, src=g.ap(pattern=[[2, B], [2 * B, tp]], offset=0))  # gv[b, r] = rank r's max
+    nisa.dma_copy(dst=gx, src=g.ap(pattern=[[2, B], [2 * B, tp]], offset=1))  # gx[b, r] = its index
+    mx = nl.max(gv, axis=1, keepdims=True)
+    eq = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_eq")
+    nisa.tensor_scalar(dst=eq, data=gv, op0=nl.equal, operand0=mx)  # 1 where rank r holds the max
+    d = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_d")
+    nisa.tensor_scalar(dst=d, data=gx, op0=nl.subtract, operand0=HEAD_BIG)
+    c = nl.ndarray((B, tp), dtype=nl.float32, buffer=nl.sbuf, name="head_c")
+    nisa.tensor_tensor(dst=c, data1=d, data2=eq, op=nl.multiply)
+    nisa.tensor_scalar(dst=c, data=c, op0=nl.add, operand0=HEAD_BIG)  # index where max, BIG elsewhere
+    best = nl.min(c, axis=1, keepdims=True)
+    out = nl.ndarray((B, 1), dtype=nl.uint32, buffer=nl.shared_hbm)
+    nl.store(out, value=nl.copy(best, dtype=nl.uint32))
     return out
 
 
