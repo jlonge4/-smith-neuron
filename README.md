@@ -28,11 +28,13 @@ served by the Rust engine over its OpenAI-compatible API.
 | prefill, 1024 tokens (36 layers in one NEFF) | 88.9 ms | kernel time, median of 10 |
 | prefill, 256 tokens | 25.7 ms | kernel time; 32.3 ms step in the server |
 | TTFT, 201-token prompt | 0.033 s | was 3.71 s with one token per step |
+| `usmith bench` ISL 1024 / OSL 512, concurrency 1 | 54.3 tok/s interactivity p90 (18.4 ms/token), TTFT p90 0.106 s | one 304 s run, 32 requests (`campaigns/qwen3-8b-latency/bench/tp4_lnc1_isl1024_osl512.jsonl`) |
 
 Decode is 2.3x faster than TP1. Greedy output matches the one-token-per-step path ("The capital of France is" -> " Paris. The capital of
-Italy is Rome. ..."). These are kernel times and server step times, not `usmith bench` results yet.
+Italy is Rome. ...").
 For reference, vllm-neuron 0.24 at TP4, LNC2 (8 physical cores) measured TPOT 70.9 ms and TTFT 242 ms
-at 3500 input tokens; the matching `usmith bench` run is next.
+at 3500 input tokens: usmith decode is 3.9x faster on half the physical cores. The 3500-token TTFT
+comparison needs the 4096-token context build (`USMITH_TP4_CONTEXT=4096`), in progress.
 
 How TP4 works at LNC1: at LNC1 an `nl.shared_hbm` tensor is one buffer shared by the two cores of an
 HBM pair, and nkilib keeps intermediates there, so the engine traces nkilib calls with `shared_hbm`
