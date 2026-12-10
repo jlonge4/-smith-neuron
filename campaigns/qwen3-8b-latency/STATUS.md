@@ -165,3 +165,15 @@ Next session (issue #1): compile `layers_tp4_1L` twice and compare `kernel.neff`
 multi-rank tracing sharing the gpt_oss fork's block-table memo). If they differ, serialize the attention
 trace per rank, then verify: hashes equal, 1-layer sim vs NumPy < 2e-2, 1-layer device vs NumPy with real
 weights and nonzero cache and position, 36-layer tokens equal TP1. Branches: tp4-decode-wip, prefill-staged-wip.
+
+## 2026-12-10 TP4 decode works (branch tp4-decode-wip)
+
+Root cause of the wrong TP4 tokens: at LNC1 a `nl.shared_hbm` tensor is one buffer for both cores of an HBM
+pair, and nkilib (gpt_oss attention fork, mlp, qkv, cascaded_max) keeps intermediates there, so the two ranks
+of a pair overwrote each other. Fix: trace those calls with `shared_hbm` mapped to private `nl.hbm`
+(`_private_shared_hbm` in kernels/step.py). Found with a 1-layer per-rank device runner against NumPy
+(methodology/LOOP.md "Prove small, tune, then scale").
+
+Measured on trn2.3xlarge, TP4 at LNC1 (cores 0-3), 36-layer single NEFF: greedy tokens coherent and
+identical over 4 repeats; decode step exec p50 18.3 ms (TP1: 42.2 ms; floor 5.93 ms). Prefill still runs
+one token per step through the decode NEFF. Benchmark JSON not captured yet.

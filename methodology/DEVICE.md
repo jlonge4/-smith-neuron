@@ -16,6 +16,7 @@ under open questions.
 | NKI parses kernel source from a file. A generated kernel (for example one with a per-layer argument list) must be written to a `.py` file and imported. | `device.py:layers_source` |
 | libnrt refuses a collective NEFF unless `NEURON_RT_ROOT_COMM_ID` is set. On one node use `127.0.0.1:<port>`. | commit d8918d5 |
 | One engine process has one LNC setting (`NEURON_LOGICAL_NC_CONFIG`): every NEFF it loads (prefill and decode) must be compiled at that LNC. | engine design |
+| At LNC1 with `NKI_LNC1_SHARED_HBM=1`, a `nl.shared_hbm` tensor is one buffer for both cores of an HBM pair (0-1, 2-3, ...). Two TP ranks on one pair overwrite each other's `shared_hbm` intermediates: nkilib's gpt_oss `attention_block_tkg` fork keeps its attention output, folded positions and KV indices there, so TP4 at LNC1 gave one correct and one wrong rank per pair, varying run to run. Private `nl.hbm` is per core. TP across paired cores at LNC1 needs kernels with no `shared_hbm` intermediates. | 1-layer TP4 device runner, 2026-12-10 |
 | Each NEFF launch per step costs time: merging a step's NEFFs into fewer launches is a direction to measure (one campaign saved 0.1 ms per launch removed). | campaign TACTICS |
 
 ## Entitlement on the host you run on

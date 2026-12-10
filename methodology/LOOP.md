@@ -86,3 +86,22 @@ and this file, then continue from STATUS.
 * Make one change per measurement. Use the same cores, buckets, SDK and benchmark config as the
   baseline row you compare against.
 * The baselines must be tuned honestly (see GOAL.md). A win over a mis-configured baseline is not a win.
+
+## Prove small, tune, then scale
+
+Every new step program (new TP, LNC, kernel, or layout) goes through these stages in order. Do not start a
+stage until the one before passes.
+
+1. **One layer on device against NumPy.** A per-rank runner loads real-shape inputs (nonzero weights,
+   nonzero KV history, a nonzero position, several positions including 0 and a page boundary), runs the
+   1-layer NEFF on every rank, and compares every rank's output with a NumPy reference at relative
+   2e-2. Run each case 3 times: the results must be identical. A 1-layer compile and run takes seconds,
+   so iterate here, not through the server.
+2. **Bisect inside the layer** when it fails: zero one block's output weights at a time (MLP down,
+   attention o_proj) to find the block; add debug outputs for intermediates (before and after each
+   collective) and compare each with its NumPy value per rank. Run a known-good control (the TP1 layer,
+   or the same layer on one rank) through the same runner first, to prove the runner and the reference.
+3. **Tune the layer** (profile, attribute, remove the largest gap) at the 1-layer size.
+4. **Scale**: all layers in one NEFF, then greedy tokens against the reference engine, then the benchmark.
+
+A multi-layer engine built on a layer that never passed stage 1 is not evidence of anything.
