@@ -59,7 +59,9 @@ device; activations pass between NEFFs in shared device buffers.
 | TP8 LNC1 decode | 1 layer (`layers_tp4_1L` at USMITH_TP=8), nonzero cache, positions 37 and 3000 | out rel 0.0060 and 0.0054 on all 8 ranks; K write rel <= 0.0078 |
 | TP8 LNC1 decode, batch 8 | 36 layers in the server, 8 prompts batched vs one at a time | greedy text identical for all 8; recall at 1008 and 3492 tokens |
 | TP8 LNC1 decode | 36 layers in the server | greedy text identical to TP4 ("The capital of France is" -> " Paris. The capital of Italy is Rome. ...") |
-| any | logit gate vs fp32 CPU reference | fails (TP1 v0: top-1 agreement 0.824); not run at TP4 |
+| TP8 LNC1 (batch-8 build, single requests) | logit gate vs fp32 HuggingFace, 4 prompts x 64 tokens, teacher-forced (`logit_gate.py --forced`) | top-1 agreement 0.9922 (2 of 256 positions differ, both in "Trainium is"); passes at --min-top1 0.98 |
+| TP8 LNC1 | same, free-running greedy | 3 of 4 prompts identical for 64 tokens; "Trainium is" diverges at token 5 ("developed by" vs "from"), after which every token differs |
+| TP1 v0 | logit gate, free-running | top-1 agreement 0.824 (free-running agreement counts every token after the first divergence as a miss) |
 
 ## Baselines (tuned)
 | engine | config | interactivity p90 | TTFT p90 | notes |
