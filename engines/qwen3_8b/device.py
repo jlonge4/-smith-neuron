@@ -67,13 +67,13 @@ def example_args(part, max_pos=MAX_POS):
     cache = z((NUM_PAGES, HKV, PAGE, D), bt)
     return {
         "prep": [z(B, np.int32), z(B, np.int32), z((V, H), bt), z((max_pos, D // 2), bt), z((max_pos, D // 2), bt)],
-        "attn": [z((B, H), bt), z((B, 1), np.float32), z((B, D // 2), bt), z((B, D // 2), bt),
+        "attn": [z((B, H), bt), z((B, 1), np.float32), z((D // 2, B), bt), z((D // 2, B), bt),
                  z((B, HKV, MAX_PAGES), np.int32), z((1, B, HQ, 1), np.uint8), z((1, H), bt),
                  z((H, (HQ + 2 * HKV) * D), bt), z((1, D), bt), z((1, D), bt), z((HQ * D, H), bt), cache, cache.copy()],
         "mlp": [z((B, 1, H), bt), z((B, H), bt), z((1, H), bt), z((H, F), bt), z((H, F), bt), z((F, H), bt),
                 z((D, B, HKV, 1), bt), z((B, HKV, 1, D), bt), z(B * HKV, np.int32), cache, cache.copy()],
         "head": [z((B, H), bt), z((1, H), bt), z((H, V), bt)],
-        "layers": [z((B, H), bt), z((B, 1), np.float32), z((B, D // 2), bt), z((B, D // 2), bt),
+        "layers": [z((B, H), bt), z((B, 1), np.float32), z((D // 2, B), bt), z((D // 2, B), bt),
                    z((B, HKV, MAX_PAGES), np.int32), z((1, B, HQ, 1), np.uint8), z((B * HKV, 1), np.uint32),
                    z((LAYERS, 1, H), bt), z((LAYERS, H, (HQ + 2 * HKV) * D), bt), z((LAYERS, 1, D), bt),
                    z((LAYERS, 1, D), bt), z((LAYERS, HQ * D, H), bt), z((LAYERS, 1, H), bt),
@@ -114,8 +114,8 @@ def example_args_tp4():
     return [
         z((B, H), bt),                                              # x
         z((B, 1), np.float32),                                      # pos_ids
-        z((B, D // 2), bt),                                         # cos
-        z((B, D // 2), bt),                                         # sin
+        z((D // 2, B), bt),                                         # cos
+        z((D // 2, B), bt),                                         # sin
         z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables (per-rank, 2 KV heads)
         z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
         z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows (2 KV heads per rank)
@@ -140,8 +140,8 @@ def example_args_tp4_1L():
     return [
         z((B, H), bt),                                              # x
         z((B, 1), np.float32),                                      # pos_ids
-        z((B, D // 2), bt),                                         # cos
-        z((B, D // 2), bt),                                         # sin
+        z((D // 2, B), bt),                                         # cos
+        z((D // 2, B), bt),                                         # sin
         z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables
         z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
         z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows

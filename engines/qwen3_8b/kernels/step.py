@@ -92,7 +92,17 @@ from engines.qwen3_8b.device import (
 
 @nki.jit
 def prep(tokens, positions, embed, cos_table, sin_table):
-    return gather(embed, 0, tokens), gather(cos_table, 0, positions), gather(sin_table, 0, positions)
+    """Embedding rows [B, H] and RoPE cos/sin for each row's position, transposed to [D/2, B]: the layers
+    view them as [D/2, B, 1] (attention_block_tkg's layout), which a plain reshape of [B, D/2] is not for B > 1."""
+    out = [gather(embed, 0, tokens)]
+    for table in (cos_table, sin_table):
+        rows = gather(table, 0, positions)  # [B, D/2]
+        t = nl.ndarray((D // 2, B), dtype=table.dtype, buffer=nl.shared_hbm)
+        for b in range(B):
+            nisa.dma_copy(dst=t.ap(pattern=[[B, D // 2], [1, 1]], offset=b),
+                          src=rows.ap(pattern=[[1, D // 2], [1, 1]], offset=b * (D // 2)))
+        out.append(t)
+    return tuple(out)
 
 
 @nki.jit
