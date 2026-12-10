@@ -10,6 +10,7 @@ under open questions.
 |---|---|
 | Compile and serve at LNC1: `NEURON_LOGICAL_NC_CONFIG=1`. At the default LNC2, nkilib's gather fails at B=1: `index size (1) must be divisible by num_shards (2)`. | compile error, 2026-12-09 |
 | LNC1 exposes 8 NeuronCores. Cores share HBM capacity in pairs: core 1 failed to allocate while core 0 held 17 GB; core 4 worked. | serve logs, 2026-12-09 |
+| A process must own both cores of an HBM pair: with `NEURON_RT_VISIBLE_CORES=0` alone, loading a NEFF fails with `TDRV:tdrv_scratchpad_model_init current process does not own all physical cores on HBM, while enabled optimizations assume otherwise`. Use `NEURON_RT_VISIBLE_CORES=0-1` and run on core 0. | prefill stage timing, 2026-12-10 |
 | HBM roof: 648 GB/s for one core, counting read + write bytes, with its pair neighbor idle. Whether the two cores of a pair split this bandwidth is not measured. Measure it before placing TP ranks on both cores of a pair. | `scripts/probe/hbm_roof.py` (512 MiB copy kernel) |
 | `nki.execute` writes `$NKI_ARTIFACTS_DIR/kernel.neff`, then raises ImportError because nrtpy is not in the image. That is expected: the Rust `nrt` executor runs the NEFF. | every compile |
 | NKI parses kernel source from a file. A generated kernel (for example one with a per-layer argument list) must be written to a `.py` file and imported. | `device.py:layers_source` |
