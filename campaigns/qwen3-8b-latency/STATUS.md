@@ -57,7 +57,7 @@ device; activations pass between NEFFs in shared device buffers.
 ## Baselines (tuned)
 | engine | config | interactivity p90 | TTFT p90 | notes |
 |---|---|---|---|---|
-| vllm-neuron 0.24 | TP4 LNC2 (8 physical cores), ISL 3500 | TPOT 70.9 ms | 242 ms | reported by the human; tuning, OSL and run count not recorded here, so not yet a like-for-like comparison |
+| vllm-neuron 0.24 | TP4 LNC2 (8 physical cores), ISL 3500 | TPOT p50 70.9 ms | TTFT p50 242 ms | reported by the human (untuned, older SDK); OSL and run count not recorded |
 | sglang-neuron | - | - | - | |
 
 ## Plan

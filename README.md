@@ -42,11 +42,14 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 | config | interactivity p90 | time per token | TTFT p90 | runs |
 |---|---|---|---|---|
 | TP4, 4 cores | 54.3 tok/s | 18.4 ms | 0.106 s | 1 (304 s, 32 requests) |
-| TP1, 1 core (prefill one token per step) | 22.8 tok/s | 43.9 ms | 44.8 s | 2 |
+| TP1, 1 core (prefill one token per step) | 22.8 tok/s | 43.9 ms | 44.9 s | 2 |
 
-Baselines are not measured here yet. A vllm-neuron 0.24 run at TP4 LNC2 reported TPOT 70.9 ms and TTFT
-242 ms at 3500 input tokens; that is a different input length and core count, so it is not a
-comparison yet.
+### 3500 input tokens, concurrency 1
+
+| engine | config | time per output token p50 | TTFT p50 |
+|---|---|---|---|
+| vllm-neuron 0.24 | TP4, LNC2 (8 physical cores), older SDK | 70.9 ms | 242 ms |
+| usmith | TP4, LNC1 (4 physical cores), 4096-token context, OSL 512 | running | running |
 
 Not done yet: 3500-token benchmark (4096-token context build in progress), TP8, the logit gate against
 the fp32 reference, and the decode MLP gap (TACTICS T014).
