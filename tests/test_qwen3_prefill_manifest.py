@@ -64,3 +64,19 @@ def test_tp_degree_from_env():
     out = subprocess.run([sys.executable, "-c", code], env={**os.environ, "USMITH_TP": "8"}, capture_output=True,
                          text=True, check=True).stdout.split()
     assert out == ["8", "4", "1", str((4 + 2) * 128), "1536", "8"]
+
+
+def test_decode_batch_from_env():
+    """USMITH_DECODE_B sizes the decode rows and the KV pool; without decode:1 there is no prefill:1."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    code = ("from engines.qwen3_8b import device as d; import json; "
+            "m = d.add_prefill_tp4({'neffs': {}, 'programs': {'decode:8': {}, 'prefill:8': {'same_as': 'decode:8'}}}, (3584,)); "
+            "print(json.dumps([d.B, d.NUM_PAGES_TP4, sorted(m['programs']), m['prefill_buckets']]))")
+    env = {**os.environ, "USMITH_DECODE_B": "8", "USMITH_TP4_CONTEXT": "4096"}
+    out = json.loads(subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
+                                    check=True).stdout)
+    assert out == [8, 8 * 256 + 1, ["decode:8", "prefill:3584"], [3584]]

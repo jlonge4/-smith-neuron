@@ -28,7 +28,7 @@ import numpy as np
 
 H, HQ, HKV, D, F, V, LAYERS = 4096, 32, 8, 128, 12288, 151936, 36
 EPS, THETA = 1e-6, 1e6
-B = 1
+B = int(os.environ.get("USMITH_DECODE_B", "1"))  # decode batch rows (one NEFF set per B; read at import)
 PAGE, MAX_PAGES, NUM_PAGES = 32, 64, 257  # 2048-token context; page 0 is the engine's scratch page
 MAX_POS = PAGE * MAX_PAGES
 SBUF_KIB = 200  # explicit SBUF manager size for attention and MLP inside the all-layers kernel
@@ -52,7 +52,7 @@ HKV_PER_RANK = HKV // TP4
 CTX_TP4 = int(os.environ.get("USMITH_TP4_CONTEXT", "2048"))
 PAGE_TP4 = 16
 MAX_PAGES_TP4 = CTX_TP4 // PAGE_TP4
-NUM_PAGES_TP4 = 2 * MAX_PAGES_TP4 + 1
+NUM_PAGES_TP4 = max(2, B) * MAX_PAGES_TP4 + 1  # max(2, B) full-length sequences
 MAX_POS_TP4 = CTX_TP4
 
 
@@ -420,7 +420,7 @@ def build_tp4(model_path, out, reuse_neffs=False):
     m = export_staged(
         out, weights_by_rank[0], dtypes, state,
         neffs={p: f"neff/{p}/kernel.neff" for p in parts},
-        calls=calls_mega_tp4(),
+        calls=calls_mega_tp4(), buckets=(B,),
         layout={"page_size": PAGE_TP4, "num_pages": NUM_PAGES_TP4, "max_pages_per_seq": MAX_PAGES_TP4},
         # paged_kv uses HKV_PER_RANK and PAGE_TP4=16 to match the NEFF's internal block_length.
         paged_kv={"heads": HKV_PER_RANK, "page_size": PAGE_TP4},
@@ -610,10 +610,13 @@ def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4) -> dict:
     programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF."""
     m = dict(manifest)
     m["neffs"] = {**m["neffs"], **{f"prefill_{b}": f"neff/prefill_{b}/kernel.neff" for b in buckets}}
-    progs = {k: v for k, v in m["programs"].items() if not k.startswith("prefill:") or k == "prefill:1"}
+    # prefill:1 (one token through the decode NEFF) only exists with a B=1 decode program: a B-row decode
+    # NEFF cannot take B tokens of one prompt (each row writes its K/V during the step the next row reads).
+    one = "decode:1" in m["programs"]
+    progs = {k: v for k, v in m["programs"].items() if not k.startswith("prefill:") or (k == "prefill:1" and one)}
     progs.update({f"prefill:{b}": prefill_program_tp4(b) for b in buckets})
     m["programs"] = progs
-    m["prefill_buckets"] = sorted({1, *buckets})
+    m["prefill_buckets"] = sorted({*([1] if one else []), *buckets})
     return m
 
 
