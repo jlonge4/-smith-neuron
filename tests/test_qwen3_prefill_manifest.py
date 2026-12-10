@@ -66,6 +66,28 @@ def test_tp_degree_from_env():
     assert out == ["8", "4", "1", str((4 + 2) * 128), "1536", "8"]
 
 
+def test_head_tp_shards_lm_head():
+    """At TP > 1 the decode head is head_tp: rank r gets lm_head columns [r*V/TP, (r+1)*V/TP) and vocab_base r*V/TP;
+    the full lm_head stays resident for prefill. USMITH_HEAD_TP=0 restores head."""
+    import os
+    import subprocess
+    import sys
+
+    code = ("from engines.qwen3_8b import device as d; import numpy as np; "
+            "lm = np.arange(4 * 16, dtype=np.float32).reshape(4, 16); w = d.shard_weights({'lm_head': lm}, 3, 8); "
+            "print(d.HEAD_PART, d.calls_mega_tp4()[-1]['neff'], w['lm_head'].shape[1], "
+            "int(w['lm_head_shard'][0, 0]), w['lm_head_shard'].shape[1], float(w['vocab_base'][0, 0]))")
+    off = ("from engines.qwen3_8b import device as d; import numpy as np; "
+           "print(d.HEAD_PART, d.calls_mega_tp4()[-1]['neff'], sorted(d.shard_weights({'lm_head': np.zeros((4, 16))}, 3, 8)))")
+
+    def run(src, **e):
+        return subprocess.run([sys.executable, "-c", src], env={**os.environ, "USMITH_TP": "8", **e},
+                              capture_output=True, text=True, check=True).stdout.split()
+
+    assert run(code) == ["head_tp", "head_tp", "16", "6", "2", "6.0"]
+    assert run(off, USMITH_HEAD_TP="0") == ["head", "head", "['lm_head']"]
+
+
 def test_decode_batch_from_env():
     """USMITH_DECODE_B sizes the decode rows and the KV pool; without decode:1 there is no prefill:1."""
     import json

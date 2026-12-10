@@ -43,9 +43,9 @@ LAYER_WEIGHTS = ("ln1", "wqkv", "q_norm", "k_norm", "wo", "ln2", "w_gate", "w_up
 TP4 = int(os.environ.get("USMITH_TP", "4"))
 HQ_PER_RANK = HQ // TP4
 HKV_PER_RANK = HKV // TP4
-# USMITH_HEAD_TP=1: multi-core builds use head_tp (each rank reads V/TP lm_head columns, then all-gather of
-# per-rank (max, index)) instead of every rank reading the full lm_head. Read at import like USMITH_TP.
-HEAD_TP = TP4 > 1 and os.environ.get("USMITH_HEAD_TP", "0") == "1"
+# Multi-core builds use head_tp: each rank reads V/TP lm_head columns, then the ranks all-gather per-rank
+# (max, index). USMITH_HEAD_TP=0 restores head (every rank reads the full lm_head). Read at import like USMITH_TP.
+HEAD_TP = TP4 > 1 and os.environ.get("USMITH_HEAD_TP", "1") == "1"
 HEAD_PART = "head_tp" if HEAD_TP else "head"
 
 # TP4 KV-cache layout: attention_block_tkg auto-halves block_length from 32 to 16 at this
