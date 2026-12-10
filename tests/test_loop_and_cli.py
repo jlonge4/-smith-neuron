@@ -80,3 +80,14 @@ def test_lower_emits_one_step_kernel():
     assert "l0_k_cache" in ret and "l35_v_cache" in ret  # written state is returned, so NKI aliases it
     with pytest.raises(KeyError):
         lower(prog, {}, "x")
+
+
+def test_entitle_hardware_and_tp_override(capsys):
+    camp = load(CAMP, hardware="trn2-lnc1", tp=1)
+    assert camp.hw.name == "trn2-lnc1" and camp.layout.tp == 1
+    e = entitle(camp.programs()[("decode", 1)], camp.hw, {"kv_len": 2048})
+    assert e.t_collectives == 0.0  # TP1 has no collectives
+    # one-core weight floor: every bf16 weight read once at the campaign's measured roof
+    assert e.floor_ideal == pytest.approx(e.q_mandatory / camp.hw.hbm_bw.value, rel=0.01)
+    cli.main(["entitle", str(CAMP), "--bucket", "1", "--hardware", "trn2-lnc1", "--tp", "1"])
+    assert "trn2-lnc1" in capsys.readouterr().out

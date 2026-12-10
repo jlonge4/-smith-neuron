@@ -35,7 +35,9 @@ primary evidence (the profile, the benchmark JSON).
 ## Parallel work
 Spawn one subagent per direction, each in its own git worktree and pinned to its own NeuronCores
 (`NEURON_RT_VISIBLE_CORES`). Never benchmark on cores another subagent is using. The fresh-subagent
-review is done by a subagent that did not write the change.
+review is done by a subagent that did not write the change. Every brief includes the rules in
+`methodology/DEVICE.md` (branch head, simulate first, no edits to site-packages or shared clones,
+core pairs). At most 3 agents at a time.
 
 ## Commands
 ```

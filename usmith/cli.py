@@ -17,9 +17,9 @@ import sys
 from pathlib import Path
 
 
-def _campaign(path):
+def _campaign(path, hardware=None, tp=None):
     from .campaign import load
-    return load(path)
+    return load(path, hardware, tp)
 
 
 def cmd_programs(a):
@@ -33,7 +33,7 @@ def cmd_programs(a):
 
 def cmd_entitle(a):
     from .entitle import entitle, gap
-    c = _campaign(a.campaign)
+    c = _campaign(a.campaign, a.hardware, a.tp)
     p = c.programs()[(a.phase, a.bucket)]
     ctx = {"kv_len": a.kv_len} if a.phase == "decode" else {"prefix": a.prefix}
     e = entitle(p, c.hw, ctx)
@@ -101,6 +101,8 @@ def main(argv=None):
     e.add_argument("--measured-us", type=float)
     e.add_argument("--node-times", help="JSON {node: microseconds} from the profile")
     e.add_argument("--json")
+    e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
+    e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")
     e.set_defaults(fn=cmd_entitle)
     lo = sub.add_parser("lower")
     lo.add_argument("campaign")

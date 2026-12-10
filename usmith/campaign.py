@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -32,9 +32,14 @@ class Campaign:
         return list(self.cfg["buckets"]["prefill"])
 
 
-def load(path: str | Path) -> Campaign:
+def load(path: str | Path, hardware: str | None = None, tp: int | None = None) -> Campaign:
+    """``hardware`` and ``tp`` override campaign.yaml for analysis on another target (for example the
+    trn2 host a Phase 0 runs on). Roofs from the campaign's roofs file apply only when the file names
+    that hardware (``Hardware.with_overrides``)."""
     p = Path(path)
     cfg = yaml.safe_load((p / "campaign.yaml").read_text())
-    hw = get_hardware(cfg["hardware"], p / cfg.get("roofs", "roofs.json"))
+    hw = get_hardware(hardware or cfg["hardware"], p / cfg.get("roofs", "roofs.json"))
     lay = Layout(**cfg["layout"])
+    if tp:
+        lay = replace(lay, tp=tp)
     return Campaign(p, cfg, hw, lay)

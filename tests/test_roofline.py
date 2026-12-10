@@ -4,7 +4,7 @@ Entitlement curriculum (groundedai.tech/blog/hardware-entitlement-roofline-curri
 import pytest
 
 from usmith import roofline as rl
-from usmith.hw import TRN2_LNC1, Hardware, Roof
+from usmith.hw import TRN2_LNC1, TRN3_LNC1, Hardware, Roof
 
 MiB = 1 << 20
 
@@ -106,3 +106,15 @@ def test_measured_override(tmp_path):
     assert hw.hbm_bw.source == "measured"
     assert hw.hbm_bw.value == pytest.approx(335.5e9)
     assert hw.te_peak["bf16"].source == "spec"
+
+
+def test_override_collectives_and_hardware_guard(tmp_path):
+    p = tmp_path / "roofs.json"
+    p.write_text('{"hardware": "trn2-lnc1", "hbm_bw": 6.48e11, "collective_latency": {"all_reduce": 1.24e-5}}')
+    hw = TRN2_LNC1.with_overrides(p)
+    assert hw.hbm_bw.value == pytest.approx(648e9)
+    assert hw.collective_latency["all_reduce"].value == pytest.approx(12.4e-6)
+    assert hw.collective_latency["all_reduce"].source == "measured"
+    # roofs measured on trn2 never override another target
+    other = TRN3_LNC1.with_overrides(p)
+    assert other is TRN3_LNC1

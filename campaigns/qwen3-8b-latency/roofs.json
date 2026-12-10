@@ -1,0 +1,5 @@
+{
+  "hardware": "trn2-lnc1",
+  "hbm_bw": 6.48e11,
+  "note": "scripts/probe/hbm_roof.py copy kernel, 512 MiB HBM->HBM, median 1.656 ms over 20 runs, one NeuronCore at LNC1 with its HBM-sharing neighbor idle, trn2.3xlarge, 2026-12-09. Counts read + write bytes."
+}

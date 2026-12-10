@@ -59,10 +59,16 @@ class Hardware:
     def with_overrides(self, path: str | Path) -> Hardware:
         """Apply measured roofs from a JSON file::
 
-            {"hbm_bw": 6.9e11, "te_peak": {"bf16": 1.5e14}, "link_bw": 1.2e12,
-             "note": "copy-kernel sweep 2026-12-10, trn3 host i-0abc"}
+            {"hardware": "trn2-lnc1", "hbm_bw": 6.48e11, "te_peak": {"bf16": 1.5e14},
+             "link_bw": 1.2e12, "collective_latency": {"all_reduce": 1.24e-5},
+             "note": "copy kernel 512 MiB, trn2.3xlarge, 2026-12-09"}
+
+        ``hardware`` names the target the roofs were measured on. A file measured on other hardware
+        is not applied (returns ``self`` unchanged): a trn2 roof must not override a trn3 entry.
         """
         data = json.loads(Path(path).read_text())
+        if data.get("hardware", self.name) != self.name:
+            return self
         note = data.get("note", f"measured ({Path(path).name})")
         hw = self
         if "hbm_bw" in data:
@@ -74,6 +80,11 @@ class Hardware:
             hw = replace(hw, te_peak=te)
         if "link_bw" in data:
             hw = replace(hw, link_bw=Roof(float(data["link_bw"]), "measured", note))
+        if "collective_latency" in data:
+            lat = dict(hw.collective_latency)
+            for op, v in data["collective_latency"].items():
+                lat[op] = Roof(float(v), "measured", note)
+            hw = replace(hw, collective_latency=lat)
         return hw
 
     def describe(self) -> str:
