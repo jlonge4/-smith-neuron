@@ -270,7 +270,12 @@ impl LoadedNeff {
             let base = t.name.strip_suffix(MUST_ALIAS_SUFFIX).unwrap_or(&t.name);
             if let Some(d) = lookup(t, base) {
                 if d.size() != t.size {
-                    bail!("{}: bound tensor has {} bytes, NEFF expects {}", t.name, d.size(), t.size);
+                    bail!(
+                        "{}: bound tensor has {} bytes, NEFF expects {}",
+                        t.name,
+                        d.size(),
+                        t.size
+                    );
                 }
                 set.add(&t.name, d)?;
             } else {
@@ -395,10 +400,21 @@ fn load_program(
     };
     for (ci, call) in plan.calls.iter().enumerate() {
         let what = || format!("{key} call {ci} ({})", call.neff);
+        // Per-call TP: use call.ranks when set, else fall back to the global tp.
+        let call_tp = if call.ranks > 0 { call.ranks } else { tp };
+        if call_tp != tp {
+            bail!(
+                "{}: call {} ranks={} differs from manifest tp={}",
+                key,
+                call.neff,
+                call_tp,
+                tp
+            );
+        }
         let mut ranks = Vec::with_capacity(tp);
         for (r, res) in resident.iter().enumerate() {
             let vnc = start_core + r as i32;
-            let mut ln = LoadedNeff::open(&neffs[&call.neff], vnc, r, tp).with_context(what)?;
+            let mut ln = LoadedNeff::open(&neffs[&call.neff], vnc, r, call_tp).with_context(what)?;
             let target = |t: &TensorInfo| {
                 let base = t.name.strip_suffix(MUST_ALIAS_SUFFIX).unwrap_or(&t.name);
                 staged::resolve(call, base, |n| res.contains_key(n), paged)
@@ -413,7 +429,11 @@ fn load_program(
                     }
                     Target::Activation(n) => {
                         if !p.acts[r].contains_key(&n) {
-                            bail!("{}: NEFF input {} reads {n}, which no earlier call writes", what(), t.name);
+                            bail!(
+                                "{}: NEFF input {} reads {n}, which no earlier call writes",
+                                what(),
+                                t.name
+                            );
                         }
                         reads.push(n);
                     }
@@ -548,7 +568,9 @@ impl Executor for NrtExecutor {
         }
         for (ci, ranks) in p.calls.iter().enumerate() {
             if ranks.len() == 1 {
-                ranks[0].execute().with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
+                ranks[0]
+                    .execute()
+                    .with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
                 continue;
             }
             let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
@@ -570,9 +592,12 @@ impl Executor for NrtExecutor {
                 res.with_context(|| format!("{}:{bucket} call {ci}, rank {r}", phase.as_str()))?;
             }
         }
+        // Decode writes one token per row; a prefill NEFF may write only the last row's token (the engine
+        // uses out[0] for prefill), so read what the tensor holds, up to one token per row.
         let out = &p.acts[0][NEXT_TOKENS];
-        let mut v = vec![0i32; bucket];
-        let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), bucket * 4) };
+        let n = (out.size / 4).min(bucket);
+        let mut v = vec![0i32; n];
+        let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
         out.read(buf, 0)?;
         Ok(v)
     }

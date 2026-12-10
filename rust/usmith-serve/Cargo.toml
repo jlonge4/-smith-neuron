@@ -35,3 +35,7 @@ required-features = ["neuron"]
 [[example]]
 name = "nrt_run"
 required-features = ["neuron"]
+
+[[example]]
+name = "nrt_time_tp"
+required-features = ["neuron"]

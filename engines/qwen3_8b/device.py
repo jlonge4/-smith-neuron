@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -31,8 +32,20 @@ B = 1
 PAGE, MAX_PAGES, NUM_PAGES = 32, 64, 257  # 2048-token context; page 0 is the engine's scratch page
 MAX_POS = PAGE * MAX_PAGES
 SBUF_KIB = 200  # explicit SBUF manager size for attention and MLP inside the all-layers kernel
-PARTS = {"split": ("prep", "attn", "mlp", "head"), "mega": ("prep", "layers", "head")}
+PARTS = {"split": ("prep", "attn", "mlp", "head"), "mega": ("prep", "layers", "head"),
+         "tp4": ("prep", "layers_tp4", "head"),
+         "tp4_split": ("prep", "layers_tp4_1L", "head")}
 LAYER_WEIGHTS = ("ln1", "wqkv", "q_norm", "k_norm", "wo", "ln2", "w_gate", "w_up", "w_down")
+
+# TP4 constants: 4 NeuronCores each holding 1/4 of the QKV heads and weights.
+TP4 = 4
+HQ_PER_RANK = HQ // TP4   # 8 Q heads per rank
+HKV_PER_RANK = HKV // TP4  # 2 KV heads per rank
+
+# TP4 KV-cache layout: attention_block_tkg auto-halves block_length from 32 to 16 at this
+# context budget, so we use PAGE=16 from the start to keep the host and NEFF in sync.
+# MAX_PAGES_TP4 = 128 preserves the same 2048-token context (16 × 128).
+PAGE_TP4, MAX_PAGES_TP4, NUM_PAGES_TP4 = 16, 128, 257  # page 0 is the engine scratch page
 
 
 def bf16():
@@ -86,24 +99,191 @@ def layers_source(n_layers):
     ])
 
 
+def example_args_tp4():
+    """Zero arrays for the TP4 layers kernel (per-rank shapes), for compiling."""
+    bt, z = bf16(), np.zeros
+    cache = z((NUM_PAGES_TP4, HKV_PER_RANK, PAGE_TP4, D), bt)
+    return [
+        z((B, H), bt),                                              # x
+        z((B, 1), np.float32),                                      # pos_ids
+        z((B, D // 2), bt),                                         # cos
+        z((B, D // 2), bt),                                         # sin
+        z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables (per-rank, 2 KV heads)
+        z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
+        z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows (2 KV heads per rank)
+        # stacked layer weights (per-rank shapes):
+        z((LAYERS, 1, H), bt),                                   # ln1
+        z((LAYERS, H, (HQ_PER_RANK + 2 * HKV_PER_RANK) * D), bt),  # wqkv  [H, 1536]
+        z((LAYERS, 1, D), bt),                                   # q_norm
+        z((LAYERS, 1, D), bt),                                   # k_norm
+        z((LAYERS, HQ_PER_RANK * D, H), bt),                     # wo     [1024, H]
+        z((LAYERS, 1, H), bt),                                   # ln2
+        z((LAYERS, H, F // TP4), bt),                            # w_gate [H, 3072]
+        z((LAYERS, H, F // TP4), bt),                            # w_up   [H, 3072]
+        z((LAYERS, F // TP4, H), bt),                            # w_down [3072, H]
+        *[cache.copy() for _ in range(2 * LAYERS)],                # k_cache_i, v_cache_i
+    ]
+
+
+def example_args_tp4_1L():
+    """Zero arrays for the 1-layer TP4 layers kernel (per-rank shapes), for compiling."""
+    bt, z = bf16(), np.zeros
+    cache = z((NUM_PAGES_TP4, HKV_PER_RANK, PAGE_TP4, D), bt)
+    return [
+        z((B, H), bt),                                              # x
+        z((B, 1), np.float32),                                      # pos_ids
+        z((B, D // 2), bt),                                         # cos
+        z((B, D // 2), bt),                                         # sin
+        z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables
+        z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
+        z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows
+        # single-layer weights (shape (1, ...) so ln1[0] etc. work):
+        z((1, 1, H), bt),                                           # ln1
+        z((1, H, (HQ_PER_RANK + 2 * HKV_PER_RANK) * D), bt),       # wqkv
+        z((1, 1, D), bt),                                           # q_norm
+        z((1, 1, D), bt),                                           # k_norm
+        z((1, HQ_PER_RANK * D, H), bt),                             # wo
+        z((1, 1, H), bt),                                           # ln2
+        z((1, H, F // TP4), bt),                                    # w_gate
+        z((1, H, F // TP4), bt),                                    # w_up
+        z((1, F // TP4, H), bt),                                    # w_down
+        cache.copy(), cache.copy(),                                  # k_cache_0, v_cache_0
+    ]
+
+
+def layers_source_tp4(n_layers):
+    """Source of the TP4 all-layers kernel.  Identical signature to layers_source except:
+    - uses decoder_layer_tp4 (adds all-reduces after o_proj and down_proj),
+    - kv_cache tensors have shape [NUM_PAGES, HKV_PER_RANK, PAGE, D],
+    - ReplicaGroup for TP4 is created inside the kernel (compile-time constant).
+    Generated for the same reason as layers_source: variadic cache count.
+    """
+    caches = [f"{c}_{i}" for c in ("k_cache", "v_cache") for i in range(n_layers)]
+    sig = ", ".join((*STEP_ARGS, *LAYER_WEIGHTS, *caches))
+    body = [f"    h = decoder_layer_tp4({i}, h, {', '.join(STEP_ARGS[1:])}, {', '.join(LAYER_WEIGHTS)}, "
+            f"k_cache_{i}, v_cache_{i}, group)" for i in range(n_layers)]
+    return "\n".join([
+        "# AUTO-GENERATED by engines.qwen3_8b.device.layers_source_tp4; do not edit.",
+        "import nki",
+        "import nki.collectives as ncc",
+        "from engines.qwen3_8b.kernels.step import decoder_layer_tp4, store_out",
+        "", "",
+        "@nki.jit",
+        f"def layers_tp4({sig}):",
+        f"    group = ncc.ReplicaGroup([list(range({TP4}))])",
+        "    h = x",
+        *body,
+        f"    return (store_out(h), {', '.join(caches)})",
+        "",
+    ])
+
+
+def shard_weights(weights: dict, rank: int) -> dict:
+    """Return a copy of the stacked mega weights sharded for TP4 rank `rank`.
+
+    Input shapes (TP1 mega):
+      wqkv  [L, H, (HQ+2*HKV)*D] = [36, 4096, 6144]
+      wo    [L, HQ*D, H]          = [36, 4096, 4096]
+      w_gate / w_up [L, H, F]     = [36, 4096, 12288]
+      w_down [L, F, H]            = [36, 12288, 4096]
+
+    Output shapes per rank:
+      wqkv  [L, H, (HQ_PER_RANK + 2*HKV_PER_RANK)*D] = [36, 4096, 1536]
+      wo    [L, HQ_PER_RANK*D, H]                     = [36, 1024, 4096]
+      w_gate / w_up [L, H, F//TP4]                    = [36, 4096, 3072]
+      w_down [L, F//TP4, H]                           = [36, 3072, 4096]
+
+    Non-weight tensors (ln1, q_norm, k_norm, ln2, embed, etc.) are replicated.
+    """
+    r = rank
+    out = {}
+    for name, arr in weights.items():
+        if name == "wqkv":
+            # cols: 0..HQ*D = Q heads, then HKV*D = K heads, then HKV*D = V heads
+            q_start, q_end = r * HQ_PER_RANK * D, (r + 1) * HQ_PER_RANK * D
+            k_start, k_end = HQ * D + r * HKV_PER_RANK * D, HQ * D + (r + 1) * HKV_PER_RANK * D
+            v_start, v_end = (HQ + HKV) * D + r * HKV_PER_RANK * D, (HQ + HKV) * D + (r + 1) * HKV_PER_RANK * D
+            out[name] = np.concatenate([arr[..., q_start:q_end],
+                                         arr[..., k_start:k_end],
+                                         arr[..., v_start:v_end]], axis=-1)
+        elif name == "wo":
+            # row-shard: each rank gets HQ_PER_RANK*D rows out of HQ*D
+            start, end = r * HQ_PER_RANK * D, (r + 1) * HQ_PER_RANK * D
+            out[name] = arr[..., start:end, :]
+        elif name in ("w_gate", "w_up"):
+            # column-shard: each rank gets F//TP4 columns
+            start, end = r * (F // TP4), (r + 1) * (F // TP4)
+            out[name] = arr[..., start:end]
+        elif name == "w_down":
+            # row-shard: each rank gets F//TP4 rows
+            start, end = r * (F // TP4), (r + 1) * (F // TP4)
+            out[name] = arr[..., start:end, :]
+        elif name == "mask":
+            # mask has shape [1, B, HQ, 1]; shard to [1, B, HQ_PER_RANK, 1]
+            start, end = r * HQ_PER_RANK, (r + 1) * HQ_PER_RANK
+            out[name] = arr[..., start:end, :]
+        else:
+            out[name] = arr  # replicated: ln1, q_norm, k_norm, ln2, embed, etc.
+    return out
+
+
 def _kernel(part, out_dir):
-    if part != "layers":
+    if part not in ("layers", "layers_tp4", "layers_tp4_1L"):
         from .kernels import step
         return getattr(step, part)
     import importlib.util
-    src = Path(out_dir) / "layers_kernel.py"  # NKI reads kernel source from a file
-    src.write_text(layers_source(LAYERS))
-    spec = importlib.util.spec_from_file_location("qwen3_layers_kernel", src)
+    if part == "layers_tp4":
+        src = Path(out_dir) / "layers_tp4_kernel.py"
+        src.write_text(layers_source_tp4(LAYERS))
+        mod_name = "qwen3_layers_tp4_kernel"
+        fn_name = "layers_tp4"
+    elif part == "layers_tp4_1L":
+        src = Path(out_dir) / "layers_tp4_1L_kernel.py"
+        src.write_text(layers_source_tp4(1))
+        mod_name = "qwen3_layers_tp4_1L_kernel"
+        fn_name = "layers_tp4"
+    else:
+        src = Path(out_dir) / "layers_kernel.py"
+        src.write_text(layers_source(LAYERS))
+        mod_name = "qwen3_layers_kernel"
+        fn_name = "layers"
+    spec = importlib.util.spec_from_file_location(mod_name, src)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {src}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.layers
+    return getattr(mod, fn_name)
 
 
-def compile_part(part, out_dir):
-    """Compile one kernel to `out_dir/kernel.neff` (NKI_ARTIFACTS_DIR must be `out_dir`)."""
+def compile_part(part, out_dir, tp: int = 1):
+    """Compile one kernel to `out_dir/kernel.neff` (NKI_ARTIFACTS_DIR must be `out_dir`).
+
+    When ``tp > 1`` (TP4 build), ALL NEFFs are compiled with ``multi_rank_execute``
+    so the executor can load them all with ``nrt_load_collectives``.  Prep and head have
+    no inter-rank collectives; they run identically on every rank.
+    """
     import nki
+    if tp > 1 or part in ("layers_tp4", "layers_tp4_1L"):
+        # Collective-aware compile: all tp ranks, identical example args.
+        # For prep/head: no ReplicaGroup → runs independently on each rank.
+        # For layers_tp4/layers_tp4_1L: contains ncc.all_reduce; NKI_LNC1_SHARED_HBM=1 must be set.
+        execute = getattr(nki, "multi_rank_execute")  # noqa: B009
+        if part == "layers_tp4":
+            args_list = example_args_tp4()
+            args_tuple = tuple(args_list)
+        elif part == "layers_tp4_1L":
+            args_list = example_args_tp4_1L()
+            args_tuple = tuple(args_list)
+        else:
+            args_tuple = tuple(example_args(part))
+        per_rank = [(args_tuple, {}) for _ in range(TP4)]
+        try:
+            execute(_kernel(part, out_dir), world_size=TP4, per_rank_inputs=per_rank)
+        except ImportError as e:
+            if not (Path(out_dir) / "kernel.neff").exists():
+                raise
+            print(f"compiled {part} ({e.__cause__ or e})")
+        return
     execute = getattr(nki, "execute")  # noqa: B009  NKI 0.8 API
     try:
         execute(_kernel(part, out_dir), *example_args(part))
@@ -168,6 +348,180 @@ def calls():
     return out
 
 
+def calls_mega_tp4():
+    """prep -> TP4 all-layers -> head (same call structure as mega, different NEFF key)."""
+    return [{"neff": "prep", "ranks": TP4, "bind": {"output_0": "x0", "output_1": "cos", "output_2": "sin"}},
+            {"neff": "layers_tp4", "ranks": TP4, "bind": {"x": "x0", "pos_ids": "positions_f32",
+                                            "block_tables": "block_tables_hm",
+                                            "output_0": "x1",
+                                            **{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS)
+                                               for c in ("k_cache", "v_cache")}}},
+            {"neff": "head", "ranks": TP4, "bind": {"x": "x1", "output_0": "next_tokens"}}]
+
+
+def build_tp4(model_path, out, reuse_neffs=False):
+    """Build the TP4 mega engine: compile all 3 NEFFs with TP=4 and export per-rank weights.
+
+    All NEFFs (prep, layers_tp4, head) are compiled with multi_rank_execute(TP=4) so the
+    executor can load them all with nrt_load_collectives.  Prep and head have no collective
+    operations and run identically on each rank.  layers_tp4 uses ncc.all_reduce and
+    NKI_LNC1_SHARED_HBM=1 for real cross-rank communication.
+    """
+    from usmith.runtime.export import export_staged
+    out = Path(out)
+    parts = PARTS["tp4"]  # ("prep", "layers_tp4", "head")
+    procs = []
+    for part in parts:
+        d = out / "neff" / part
+        if reuse_neffs and (d / "kernel.neff").exists():
+            continue
+        d.mkdir(parents=True, exist_ok=True)
+        log = open(d / "compile.log", "w")  # noqa: SIM115
+        env = {**os.environ, "NKI_ARTIFACTS_DIR": str(d), "NEURON_LOGICAL_NC_CONFIG": "1",
+               "NKI_LNC1_SHARED_HBM": "1"}
+        procs.append((part, log, subprocess.Popen(
+            [sys.executable, "-m", "engines.qwen3_8b.device", "compile", part, str(d), "--tp", str(TP4)],
+            env=env, stdout=log, stderr=subprocess.STDOUT,
+        )))
+    print("exporting TP4 weights ...")
+    sd = load_hf(model_path)
+    global_w = global_weights(sd)
+    # Build stacked weights (TP1 mega format), then shard per rank.
+    per = {w: [] for w in LAYER_WEIGHTS}
+    for i in range(LAYERS):
+        for k, v in layer_weights(sd, i).items():
+            per[k].append(np.asarray(v).astype(bf16()))
+    stacked = dict(global_w)
+    stacked.update({k: np.stack(v) for k, v in per.items()})
+    del per
+    # Per-rank weight dicts (each rank gets its shard, global weights are replicated).
+    weights_by_rank = [shard_weights(stacked, r) for r in range(TP4)]
+    dtypes = {k: ("uint8" if k == "mask" else "bf16") for k in stacked}
+    # KV cache: HKV_PER_RANK heads per rank (2 KV heads, allocated zeroed).
+    # TP4 KV cache uses PAGE_TP4=16 to match the NEFF's auto-reduced block_length.
+    state = {f"l{i}.{c}": ((NUM_PAGES_TP4, HKV_PER_RANK, PAGE_TP4, D), "bf16")
+             for i in range(LAYERS) for c in ("k_cache", "v_cache")}
+    bad = []
+    for part, log, p in procs:
+        if p.wait() != 0 or not (out / "neff" / part / "kernel.neff").exists():
+            bad.append(part)
+        log.close()
+    if bad:
+        raise SystemExit(f"compile failed for {bad}; see {out}/neff/<part>/compile.log")
+    m = export_staged(
+        out, weights_by_rank[0], dtypes, state,
+        neffs={p: f"neff/{p}/kernel.neff" for p in parts},
+        calls=calls_mega_tp4(),
+        layout={"page_size": PAGE_TP4, "num_pages": NUM_PAGES_TP4, "max_pages_per_seq": MAX_PAGES_TP4},
+        # paged_kv uses HKV_PER_RANK and PAGE_TP4=16 to match the NEFF's internal block_length.
+        paged_kv={"heads": HKV_PER_RANK, "page_size": PAGE_TP4},
+        vocab=V, eos_id=_eos(model_path),
+        tokenizer=str(Path(model_path) / "tokenizer.json"),
+        tp=TP4, extra_rank_weights=weights_by_rank[1:],
+    )
+    n = len(m["programs"]["decode:1"]["calls"])
+    print(f"wrote {out}/manifest.json (tp4): {len(m['resident'])} resident tensors, {n} calls per step")
+
+
+def calls_split_tp4():
+    """Split TP4: prep + 36 × 1-layer TP4 + head (38 calls per step).
+
+    Each layer call uses the same `layers_tp4_1L` NEFF, binding layer i's
+    resident weights and KV cache.  The hidden state alternates between x0
+    and x1 (ping-pong) to avoid copies.
+    """
+    out = [{"neff": "prep", "ranks": TP4, "bind": {"output_0": "x0", "output_1": "cos", "output_2": "sin"}}]
+    for i in range(LAYERS):
+        xi, xo = f"x{i % 2}", f"x{(i + 1) % 2}"
+        lw = {w: f"l{i}.{w}" for w in LAYER_WEIGHTS}
+        out.append({"neff": "layers_tp4_1L", "ranks": TP4, "bind": {
+            **lw,
+            "x": xi,
+            "pos_ids": "positions_f32",
+            "block_tables": "block_tables_hm",
+            "k_cache_0": f"l{i}.k_cache",
+            "v_cache_0": f"l{i}.v_cache",
+            "output_0": xo,
+        }})
+    out.append({"neff": "head", "ranks": TP4, "bind": {"x": f"x{LAYERS % 2}", "output_0": "next_tokens"}})
+    return out
+
+
+def build_split_tp4(model_path, out, reuse_neffs=False):
+    """Build the TP4 split engine: compile 1-layer NEFF + export per-layer per-rank weights.
+
+    Uses the same prep and head NEFFs as mega TP4, compiled with multi_rank_execute(TP=4).
+    The layers_tp4_1L NEFF is called 36 times per decode step, once per layer, with
+    layer-i's resident weights.  Expected step time ~26 ms vs ~23 ms for the 36-layer
+    single NEFF (extra ~0.1 ms per launch × 36 layers).
+    """
+    from usmith.runtime.export import export_staged
+    out = Path(out)
+    parts = PARTS["tp4_split"]  # ("prep", "layers_tp4_1L", "head")
+    procs = []
+    for part in parts:
+        d = out / "neff" / part
+        if reuse_neffs and (d / "kernel.neff").exists():
+            continue
+        d.mkdir(parents=True, exist_ok=True)
+        log = open(d / "compile.log", "w")  # noqa: SIM115
+        env = {**os.environ, "NKI_ARTIFACTS_DIR": str(d), "NEURON_LOGICAL_NC_CONFIG": "1",
+               "NKI_LNC1_SHARED_HBM": "1"}
+        procs.append((part, log, subprocess.Popen(
+            [sys.executable, "-m", "engines.qwen3_8b.device", "compile", part, str(d), "--tp", str(TP4)],
+            env=env, stdout=log, stderr=subprocess.STDOUT,
+        )))
+    print("exporting TP4 split weights ...")
+    sd = load_hf(model_path)
+    global_w = global_weights(sd)
+    # Build stacked weights for sharding.
+    per = {w: [] for w in LAYER_WEIGHTS}
+    for i in range(LAYERS):
+        for k, v in layer_weights(sd, i).items():
+            per[k].append(np.asarray(v).astype(bf16()))
+    stacked = dict(global_w)
+    stacked.update({k: np.stack(v) for k, v in per.items()})
+    del per
+    # Rank-0 weights: shard global tensors (including mask) + per-layer weights.
+    weights = shard_weights(global_w, 0)  # shards mask to HQ_PER_RANK per rank
+    for i in range(LAYERS):
+        layer_i = {k: stacked[k][i:i+1] for k in LAYER_WEIGHTS}
+        sharded_i = shard_weights(layer_i, 0)
+        weights.update({f"l{i}.{k}": v for k, v in sharded_i.items()})
+    # Ranks 1-3 weights.
+    extra_rank_weights = []
+    for r in range(1, TP4):
+        rw = shard_weights(global_w, r)  # shards mask for this rank
+        for i in range(LAYERS):
+            layer_i = {k: stacked[k][i:i+1] for k in LAYER_WEIGHTS}
+            sharded_i = shard_weights(layer_i, r)
+            rw.update({f"l{i}.{k}": v for k, v in sharded_i.items()})
+        extra_rank_weights.append(rw)
+    dtypes = {k: ("uint8" if k == "mask" else "bf16") for k in weights}
+    # KV state: per-layer, HKV_PER_RANK heads, PAGE_TP4-sized pages.
+    state = {f"l{i}.{c}": ((NUM_PAGES_TP4, HKV_PER_RANK, PAGE_TP4, D), "bf16")
+             for i in range(LAYERS) for c in ("k_cache", "v_cache")}
+    bad = []
+    for part, log, p in procs:
+        if p.wait() != 0 or not (out / "neff" / part / "kernel.neff").exists():
+            bad.append(part)
+        log.close()
+    if bad:
+        raise SystemExit(f"compile failed for {bad}; see {out}/neff/<part>/compile.log")
+    m = export_staged(
+        out, weights, dtypes, state,
+        neffs={p: f"neff/{p}/kernel.neff" for p in parts},
+        calls=calls_split_tp4(),
+        layout={"page_size": PAGE_TP4, "num_pages": NUM_PAGES_TP4, "max_pages_per_seq": MAX_PAGES_TP4},
+        paged_kv={"heads": HKV_PER_RANK, "page_size": PAGE_TP4},
+        vocab=V, eos_id=_eos(model_path),
+        tokenizer=str(Path(model_path) / "tokenizer.json"),
+        tp=TP4, extra_rank_weights=extra_rank_weights,
+    )
+    n = len(m["programs"]["decode:1"]["calls"])
+    print(f"wrote {out}/manifest.json (tp4-split): {len(m['resident'])} resident tensors, {n} calls per step")
+
+
 def _eos(model_path):
     import json
     e = json.loads((Path(model_path) / "config.json").read_text()).get("eos_token_id")
@@ -222,20 +576,97 @@ def build(model_path, out, reuse_neffs=False, mode="mega"):
     print(f"wrote {out}/manifest.json ({mode}): {len(m['resident'])} resident tensors, {n} calls per step")
 
 
+PREFILL_BUCKETS_TP4 = (256, 1024, 2048)  # one chunk per prompt: the largest bucket is the whole context
+
+
+def prefill_program_tp4(bucket):
+    """Manifest program for one TP4 prefill bucket: a single NEFF (embed, 36 layers, last-row head) that
+    writes the same resident KV caches as decode and returns the next token."""
+    return {"calls": [{"neff": f"prefill_{bucket}", "ranks": TP4,
+                       "bind": {**{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")},
+                                "output_0": "next_tokens"}}],
+            "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}}
+
+
+def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4) -> dict:
+    """Point the manifest's prefill buckets at the prefill NEFFs (neff/prefill_<C>/kernel.neff). Decode
+    programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF."""
+    m = dict(manifest)
+    m["neffs"] = {**m["neffs"], **{f"prefill_{b}": f"neff/prefill_{b}/kernel.neff" for b in buckets}}
+    progs = {k: v for k, v in m["programs"].items() if not k.startswith("prefill:") or k == "prefill:1"}
+    progs.update({f"prefill:{b}": prefill_program_tp4(b) for b in buckets})
+    m["programs"] = progs
+    m["prefill_buckets"] = sorted({1, *buckets})
+    return m
+
+
+def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS):
+    """Compile the TP4 prefill NEFF for one bucket into out_dir (NKI_ARTIFACTS_DIR must be out_dir)."""
+    import importlib.util
+
+    import nki
+
+    from .kernels import prefill_tp4 as P
+    src = Path(out_dir) / "prefill_kernel.py"
+    src.write_text(P.prefill_source(bucket, n_layers, TP4, V))
+    spec = importlib.util.spec_from_file_location(f"qwen3_prefill_{bucket}_kernel", src)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {src}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    args = P.example_args(bucket, n_layers, TP4, V)
+    try:
+        getattr(nki, "multi_rank_execute")(mod.prefill, world_size=TP4,  # noqa: B009
+                                           per_rank_inputs=[(args, {}) for _ in range(TP4)])
+    except ImportError as e:
+        if not (Path(out_dir) / "kernel.neff").exists():
+            raise
+        print(f"compiled prefill_{bucket} ({e.__cause__ or e})")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("compile")
     c.add_argument("part", choices=sorted({p for ps in PARTS.values() for p in ps}))
     c.add_argument("out")
+    c.add_argument("--tp", type=int, default=1, help="TP degree (use 4 for TP4 build)")
     b = sub.add_parser("build")
     b.add_argument("--model-path", required=True)
     b.add_argument("-o", "--out", required=True)
-    b.add_argument("--mode", choices=sorted(PARTS), default="mega")
+    b.add_argument("--mode", choices=sorted(k for k in PARTS if k not in ("tp4", "tp4_split")), default="mega")
     b.add_argument("--reuse-neffs", action="store_true", help="keep existing out/neff/<part>/kernel.neff")
+    t = sub.add_parser("build-tp4")
+    t.add_argument("--model-path", required=True)
+    t.add_argument("-o", "--out", required=True)
+    t.add_argument("--reuse-neffs", action="store_true")
+    s = sub.add_parser("build-tp4-split")
+    s.add_argument("--model-path", required=True)
+    s.add_argument("-o", "--out", required=True)
+    s.add_argument("--reuse-neffs", action="store_true")
+    pc = sub.add_parser("compile-prefill-tp4")
+    pc.add_argument("bucket", type=int)
+    pc.add_argument("out")
+    pm = sub.add_parser("add-prefill-tp4", help="add prefill programs to an existing TP4 manifest")
+    pm.add_argument("manifest")
     a = ap.parse_args(argv)
-    if a.cmd == "compile":
-        compile_part(a.part, a.out)
+    if a.cmd == "compile-prefill-tp4":
+        compile_prefill_tp4(a.out, a.bucket)
+    elif a.cmd == "add-prefill-tp4":
+        mp = Path(a.manifest)
+        mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text())), indent=1))
+    elif a.cmd == "compile":
+        compile_part(a.part, a.out, tp=a.tp)
+    elif a.cmd == "build-tp4":
+        model = a.model_path
+        if os.path.basename(model.rstrip("/")) == "snapshots":
+            model = max(glob.glob(os.path.join(model, "*")))
+        build_tp4(model, a.out, a.reuse_neffs)
+    elif a.cmd == "build-tp4-split":
+        model = a.model_path
+        if os.path.basename(model.rstrip("/")) == "snapshots":
+            model = max(glob.glob(os.path.join(model, "*")))
+        build_split_tp4(model, a.out, a.reuse_neffs)
     else:
         model = a.model_path
         if os.path.basename(model.rstrip("/")) == "snapshots":

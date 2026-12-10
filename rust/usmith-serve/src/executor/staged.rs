@@ -25,7 +25,14 @@ use super::Phase;
 
 /// Names the engine writes every step (`StepInputs::named`); prefill's `block_table` is
 /// stored as `block_tables` when the program has no `block_table` tensor.
-pub const ENGINE_INPUTS: [&str; 6] = ["tokens", "positions", "slots", "block_tables", "block_table", "seq_lens"];
+pub const ENGINE_INPUTS: [&str; 6] = [
+    "tokens",
+    "positions",
+    "slots",
+    "block_tables",
+    "block_table",
+    "seq_lens",
+];
 
 /// Inputs computed on the host from the engine inputs for a head-major paged KV cache
 /// `[pages, heads, page_size, d]` (the layout nkilib's attention_block_tkg reads):
@@ -49,6 +56,10 @@ pub struct CallSpec {
     pub neff: String,
     #[serde(default)]
     pub bind: HashMap<String, String>,
+    /// Number of TP ranks for this call (0 = use the manifest's top-level `tp`).
+    /// Must equal the manifest `tp` when non-zero; mismatches are caught at export time.
+    #[serde(default)]
+    pub ranks: usize,
 }
 
 #[derive(Deserialize)]
@@ -106,8 +117,16 @@ pub fn plans(
             (Some(path), true) => {
                 let nk = format!("program:{k}");
                 neffs.insert(nk.clone(), path.clone());
-                let bind = spec.outputs.iter().map(|o| (o.neff_name.clone(), o.name.clone())).collect();
-                vec![CallSpec { neff: nk, bind }]
+                let bind = spec
+                    .outputs
+                    .iter()
+                    .map(|o| (o.neff_name.clone(), o.name.clone()))
+                    .collect();
+                vec![CallSpec {
+                    neff: nk,
+                    bind,
+                    ranks: 0,
+                }]
             }
             (None, false) => spec.calls.clone(),
             _ => bail!("program {k}: give exactly one of `neff` or `calls`"),
@@ -181,7 +200,10 @@ pub fn step_input_bytes(
     }
     let mpp = table.len() / seqs;
     let (h, ps) = (kv.heads as i32, kv.page_size as i32);
-    out.push(("positions_f32", pos.iter().flat_map(|&p| (p as f32).to_le_bytes()).collect()));
+    out.push((
+        "positions_f32",
+        pos.iter().flat_map(|&p| (p as f32).to_le_bytes()).collect(),
+    ));
     let mut hm = Vec::with_capacity(seqs * kv.heads * mpp);
     for b in 0..seqs {
         for g in 0..h {
@@ -207,7 +229,9 @@ mod tests {
 
     #[test]
     fn single_neff_program_is_one_call_binding_outputs() {
-        let p = progs(r#"{"decode:1": {"neff": "a.neff", "inputs": [], "outputs": [{"name": "next_tokens", "neff_name": "output_0"}]}}"#);
+        let p = progs(
+            r#"{"decode:1": {"neff": "a.neff", "inputs": [], "outputs": [{"name": "next_tokens", "neff_name": "output_0"}]}}"#,
+        );
         let (plans, index, neffs) = plans(&p, &HashMap::new()).unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(index[&(Phase::Decode, 1)], 0);
@@ -230,7 +254,13 @@ mod tests {
         let (plans, index, _) = plans(&p, &neffs).unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(index[&(Phase::Prefill, 1)], index[&(Phase::Decode, 1)]);
-        assert_eq!(plans[0].paged_kv, Some(PagedKv { heads: 8, page_size: 32 }));
+        assert_eq!(
+            plans[0].paged_kv,
+            Some(PagedKv {
+                heads: 8,
+                page_size: 32
+            })
+        );
         let bad = progs(r#"{"decode:1": {"calls": [{"neff": "nope"}]}}"#);
         assert!(super::plans(&bad, &neffs).is_err());
         let dangling = progs(r#"{"prefill:1": {"same_as": "decode:1"}}"#);
@@ -241,16 +271,24 @@ mod tests {
     fn resolve_order_resident_input_activation() {
         let c = CallSpec {
             neff: "attn".into(),
-            bind: [("k_cache", "l3.k_cache"), ("pos_ids", "positions_f32"), ("output_0", "a")]
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect(),
+            ranks: 0,
+            bind: [
+                ("k_cache", "l3.k_cache"),
+                ("pos_ids", "positions_f32"),
+                ("output_0", "a"),
+            ]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
         };
         let res = |n: &str| n.starts_with("l3.") || n == "mask";
         assert_eq!(resolve(&c, "k_cache", res, true), Target::Resident("l3.k_cache".into()));
         assert_eq!(resolve(&c, "mask", res, true), Target::Resident("mask".into()));
         assert_eq!(resolve(&c, "pos_ids", res, true), Target::Input("positions_f32".into()));
-        assert_eq!(resolve(&c, "pos_ids", res, false), Target::Activation("positions_f32".into()));
+        assert_eq!(
+            resolve(&c, "pos_ids", res, false),
+            Target::Activation("positions_f32".into())
+        );
         assert_eq!(resolve(&c, "tokens", res, false), Target::Input("tokens".into()));
         assert_eq!(resolve(&c, "output_0", res, true), Target::Activation("a".into()));
     }
@@ -264,10 +302,14 @@ mod tests {
             ("slots", &[5 * 32 + 1][..]),
             ("block_tables", &table[..]),
         ];
-        let kv = PagedKv { heads: 2, page_size: 32 };
+        let kv = PagedKv {
+            heads: 2,
+            page_size: 32,
+        };
         let out = step_input_bytes(&named, 1, Some(&kv)).unwrap();
         let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
-        let ints = |b: Vec<u8>| -> Vec<i32> { b.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect() };
+        let ints =
+            |b: Vec<u8>| -> Vec<i32> { b.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect() };
         assert_eq!(f32::from_le_bytes(get("positions_f32")[..4].try_into().unwrap()), 33.0);
         assert_eq!(ints(get("block_tables_hm")), vec![6, 10, 0, 0, 7, 11, 1, 1]);
         // slot = page 5, offset 1 -> rows ((5*2+g)*32+1)
@@ -280,15 +322,19 @@ mod tests {
     fn prefill_chunk_shares_one_block_table() {
         let kv = PagedKv { heads: 2, page_size: 4 };
         let (pos, slots, table) = (vec![0, 1, 2, 3, 4, 5], vec![8, 9, 10, 11, 12, 13], vec![2, 3, 0]);
-        let named: Vec<(&'static str, &[i32])> =
-            vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
+        let named: Vec<(&'static str, &[i32])> = vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
         let out = step_input_bytes(&named, 6, Some(&kv)).unwrap();
         let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
-        let ints = |b: Vec<u8>| b.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        let ints = |b: Vec<u8>| {
+            b.chunks(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ints(get("block_tables_hm")), vec![4, 6, 0, 5, 7, 1]);
         // slot 8 = page 2, offset 0 -> head 0 row (2*2+0)*4+0 = 16, head 1 row 20
         assert_eq!(ints(get("kv_rows"))[..4], [16, 20, 17, 21]);
-        let decode: Vec<(&'static str, &[i32])> = vec![("positions", &pos), ("slots", &slots), ("block_tables", &table)];
+        let decode: Vec<(&'static str, &[i32])> =
+            vec![("positions", &pos), ("slots", &slots), ("block_tables", &table)];
         assert!(step_input_bytes(&decode, 6, Some(&kv)).is_err());
     }
 }
