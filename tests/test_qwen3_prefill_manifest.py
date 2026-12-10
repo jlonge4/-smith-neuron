@@ -49,3 +49,18 @@ def test_tp4_context_from_env():
                               text=True, check=True).stdout.strip().split(maxsplit=3)
     assert run({}) == ["128", "257", "2048", "[256, 1024, 2048]"]
     assert run({"USMITH_TP4_CONTEXT": "4096"}) == ["256", "513", "4096", "[256, 1024, 2048, 3584, 4096]"]
+
+
+def test_tp_degree_from_env():
+    """USMITH_TP sets the multi-core build's rank count and per-rank head counts; shard_weights follows it."""
+    import os
+    import subprocess
+    import sys
+
+    code = ("from engines.qwen3_8b import device as d; import numpy as np; "
+            "w = d.shard_weights({'wqkv': np.zeros((1, 4096, 6144)), 'w_down': np.zeros((1, 12288, 4096))}, 7); "
+            "print(d.TP4, d.HQ_PER_RANK, d.HKV_PER_RANK, w['wqkv'].shape[-1], w['w_down'].shape[1], "
+            "d.prefill_program_tp4(256)['calls'][0]['ranks'])")
+    out = subprocess.run([sys.executable, "-c", code], env={**os.environ, "USMITH_TP": "8"}, capture_output=True,
+                         text=True, check=True).stdout.split()
+    assert out == ["8", "4", "1", str((4 + 2) * 128), "1536", "8"]

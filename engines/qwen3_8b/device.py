@@ -37,10 +37,12 @@ PARTS = {"split": ("prep", "attn", "mlp", "head"), "mega": ("prep", "layers", "h
          "tp4_split": ("prep", "layers_tp4_1L", "head")}
 LAYER_WEIGHTS = ("ln1", "wqkv", "q_norm", "k_norm", "wo", "ln2", "w_gate", "w_up", "w_down")
 
-# TP4 constants: 4 NeuronCores each holding 1/4 of the QKV heads and weights.
-TP4 = 4
-HQ_PER_RANK = HQ // TP4   # 8 Q heads per rank
-HKV_PER_RANK = HKV // TP4  # 2 KV heads per rank
+# Tensor-parallel degree of the multi-core build: USMITH_TP (default 4; 8 at LNC1 uses every core of a
+# trn2.3xlarge). Read at import like USMITH_TP4_CONTEXT, so compile subprocesses inherit it; the "tp4"
+# names below predate TP8. At TP4 a rank holds 8 Q heads and 2 KV heads, at TP8 4 and 1.
+TP4 = int(os.environ.get("USMITH_TP", "4"))
+HQ_PER_RANK = HQ // TP4
+HKV_PER_RANK = HKV // TP4
 
 # TP4 KV-cache layout: attention_block_tkg auto-halves block_length from 32 to 16 at this
 # context budget, so we use PAGE=16 from the start to keep the host and NEFF in sync.
