@@ -21,11 +21,12 @@ Qwen3-8B bf16, batch 1, one trn2.3xlarge, LNC1. The whole forward pass runs on d
 Rust engine over its OpenAI-compatible API. Raw results: `campaigns/qwen3-8b-latency/bench/`; details,
 correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; everything tried: `TACTICS.md`.
 
-### Decode (one token, 2048-token context)
+### Decode (one token)
 
 | config | NEFFs per token | step time | floor (`usmith entitle`) |
 |---|---|---|---|
-| TP4, 4 cores, 36 layers in one NEFF | 3 | 18.3 ms | 5.93 ms |
+| TP4, 4 cores, 36 layers in one NEFF, 4096-token context | 3 | 18.8 ms | 5.93 ms |
+| TP4, 4 cores, 36 layers in one NEFF, 2048-token context | 3 | 18.3 ms | 5.93 ms |
 | TP1, 1 core, 36 layers in one NEFF | 3 | 42.2 ms | 23.8 ms |
 | TP1, 1 core, one NEFF per attention / MLP | 74 | 49.6 ms | 23.8 ms |
 
@@ -35,7 +36,7 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 |---|---|
 | 256 tokens | 25.7 ms |
 | 1024 tokens | 88.9 ms |
-| 3584 / 4096 tokens | compiling (4096-token context build) |
+| 3584 tokens | 366.6 ms (server step p50, 35 steps) |
 
 ### End to end (`usmith bench`, ISL 1024 / OSL 512, concurrency 1)
 
@@ -49,9 +50,12 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 | engine | config | time per output token p50 | TTFT p50 |
 |---|---|---|---|
 | vllm-neuron 0.24 | TP4, LNC2 (8 physical cores), older SDK | 70.9 ms | 242 ms |
-| usmith | TP4, LNC1 (4 physical cores), 4096-token context, OSL 512 | running | running |
+| usmith | TP4, LNC1 (4 physical cores), 4096-token context, OSL 512 | 18.8 ms (53.1 tok/s) | 368 ms |
 
-Not done yet: 3500-token benchmark (4096-token context build in progress), TP8, the logit gate against
+usmith rows: one 310 s `usmith bench` run, 31 requests (`bench/tp4_lnc1_ctx4096_isl3500_osl512.jsonl`); a 3500-word
+recall prompt returns the planted word at 2007, 3006 and 3492 tokens.
+
+Not done yet: prefill speed at long prompts (TP8 next), chunked prefill past one bucket, the logit gate against
 the fp32 reference, and the decode MLP gap (TACTICS T014).
 
 ## How a decode step runs on device

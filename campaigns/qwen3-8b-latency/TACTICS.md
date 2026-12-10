@@ -101,3 +101,10 @@ measurement and the lesson. Read it before proposing anything.
 - prefill ms per layer, C=1024: 2.65 -> 1.78 (-32.8%)
 - lesson: 1.5x faster than TP4 at C=1024, no faster at C=256 (0.72 ms: 8-rank all-reduces cancel the extra compute). Not checked against NumPy; TP8 decode not measured.
 - evidence: `nrt_time_tp 20 runs, cores 0-7`
+
+## T019 [serving] 4096-token TP4 context (USMITH_TP4_CONTEXT): 256-page block tables, 4096-row rope tables, prefill bucket 3584 as one chunk -- **kept**
+- when: 2026-12-10T18:11:32+00:00, commit `e08d451`
+- decode step ms: 18.3 -> 18.8 (+2.7%)
+- entitlement: 5.93 ms decode floor at TP4
+- lesson: Serves 3500-token prompts as one 3584 chunk: TTFT p90 0.368 s, prefill step 366.6 ms (4.1x the C=1024 time; attention grows with C^2). The longer block table costs 0.5 ms per decode step. Build host-memory: models and engines in /dev/shm plus parallel prefill compiles passed the 117.9 GiB pod cap; build on NVMe, one prefill compile at a time (C=3584 trace 7.5 min, 3 GB MLIR, 16 min total).
+- evidence: `bench/tp4_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 53.04, TTFT p90 0.368 s`, `recall at 2007/3006/3492 tokens: PELICAN`

@@ -42,6 +42,7 @@ device; activations pass between NEFFs in shared device buffers.
 | v0 split, TP1 1 core (not the TP4 config) | 2026-12-09 | 49600 | 23826 (measured roof, LNC1) | 19.92 (median of 3; 19.92, 20.05, 19.90) | 51.4 (prefill one token per step) |
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
+| v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
 
 ## Correctness checks (device against NumPy)
 | config | check | result |
@@ -51,6 +52,7 @@ device; activations pass between NEFFs in shared device buffers.
 | TP4 LNC1 prefill | 1 layer, C=256 and C=1024 | out rel <= 0.0095, K/V rel <= 0.009, all ranks, 3 runs |
 | TP4 LNC1 prefill | 1 layer, 200 tokens front-padded into C=256 | next token 193 equals NumPy top-1 on all 4 ranks |
 | TP4 LNC1 prefill | 36 layers in the server | greedy text identical to one-token prefill; recall of a planted word at 146, 626 and 1346 prompt tokens |
+| TP4 LNC1, 4096 context | 36 layers in the server, C=3584 | recall of a planted word at 2007, 3006, 3492 prompt tokens; greedy text unchanged vs 2048 build |
 | TP8 LNC1 | any | not checked against NumPy yet (only 2-layer prefill timing, T018) |
 | any | logit gate vs fp32 CPU reference | fails (TP1 v0: top-1 agreement 0.824); not run at TP4 |
 
@@ -207,3 +209,16 @@ Next:
    chunks (attention_cte k_prior/v_prior gathered from the paged cache).
 3. TP8 at LNC1: verify the layer against NumPy, time decode; pick TP4 or TP8 for the benchmark.
 4. Generation runs past the end of a chat reply in some prompts: compare with the HF reference.
+
+## 2026-12-10 4096-token context (USMITH_TP4_CONTEXT=4096)
+
+Decode 18.8 ms at 4096 context (18.3 ms at 2048; longer block table). Prefill bucket 3584: 366.6 ms server
+step p50. `usmith bench` ISL 3500 / OSL 512, 1 run: interactivity p90 53.04 tok/s, TTFT p90 0.368 s
+(`bench/tp4_lnc1_ctx4096_isl3500_osl512.jsonl`). vllm-neuron 0.24 reference (TP4 LNC2, 8 physical cores):
+TPOT 70.9 ms, TTFT 242 ms. Prefill at 3584 is 4.1x the 1024 time (attention grows with C^2).
+Box note: the first 4096 build ran out of host memory (models and engines in /dev/shm plus parallel
+compiles); builds now run on NVMe, one prefill compile at a time.
+
+Next: prefill time at long prompts. TP8 at LNC1 measured 1.5x faster prefill per layer at C=1024 (T018,
+not yet checked against NumPy): verify the layer, then a TP8 prefill NEFF; or profile the C=3584 prefill
+and attribute it against entitlement first.
