@@ -145,7 +145,6 @@ def step_source_tp(n_layers):
 
 def example_args_step_tp(n_layers=LAYERS):
     """Zero arrays for step_tp in signature order (per-rank shapes)."""
-    bt, z = bf16(), np.zeros
     a = example_args_tp4()
     lw = [w[:n_layers] for w in a[7:7 + len(LAYER_WEIGHTS)]]
     caches = a[7 + len(LAYER_WEIGHTS):][: 2 * n_layers]
