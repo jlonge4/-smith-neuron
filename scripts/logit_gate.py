@@ -2,7 +2,10 @@
 on the same weights.
 
 Checks, on fixed prompts: greedy tokens identical for the first --tokens steps,
-and top-1 agreement >= --min-top1 over all positions. The CPU reference itself
+and top-1 agreement >= --min-top1 over all positions. Free-running agreement stops meaning anything after
+the first divergence (every later token has a different prefix), so --forced instead feeds the engine the
+prompt plus the reference continuation up to each position and compares its next token with the
+reference's (teacher forcing): one 1-token request per position. The CPU reference itself
 is gated against HuggingFace in tests/test_qwen3_equivalence.py, so this
 compares the Neuron engine to a trusted oracle without needing HF at gate time.
 
@@ -58,6 +61,14 @@ def engine_tokens(url, prompts_ids, n):
     return outs
 
 
+def forced_tokens(url, prompts_ids, ref):
+    """Engine's next token after prompt + ref[:k], for every k (teacher forcing)."""
+    outs = []
+    for ids, r in zip(prompts_ids, ref):
+        outs.append([engine_tokens(url, [ids + r[:k]], 1)[0][0] for k in range(len(r))])
+    return outs
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--campaign", required=True)
@@ -65,14 +76,16 @@ def main():
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--min-top1", type=float, default=0.99)
     ap.add_argument("--ref-cache", help="JSON file for the reference tokens: read if present, else written")
+    ap.add_argument("--model-path", help="HF snapshot (default: campaign.yaml model_path)")
+    ap.add_argument("--forced", action="store_true", help="teacher-forced per-position agreement (see above)")
     a = ap.parse_args()
     camp = load(a.campaign)
-    path = camp.cfg["model_path"]
+    path = a.model_path or camp.cfg["model_path"]
+    camp.cfg["model_path"] = path
     mcfg = Qwen3Config.from_hf(path)
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(f"{path}/tokenizer.json")
     ids = [tok.encode(p).ids for p in PROMPTS]
-    got = engine_tokens(a.url, ids, a.tokens)
     cache = Path(a.ref_cache) if a.ref_cache else None
     key = {"prompts": ids, "tokens": a.tokens}
     if cache and cache.exists() and json.loads(cache.read_text())["key"] == key:
@@ -81,6 +94,15 @@ def main():
         ref = reference(camp, mcfg, path, ids, a.tokens)
         if cache:
             cache.write_text(json.dumps({"key": key, "ref": ref}))
+    if a.forced:
+        got = forced_tokens(a.url, ids, ref)
+        miss = [(p, k) for p, r, g in zip(PROMPTS, ref, got) for k, (x, y) in enumerate(zip(r, g)) if x != y]
+        agree = 1 - len(miss) / sum(len(r) for r in ref)
+        for p, k in miss:
+            print(f"{p[:40]!r}: position {k} differs")
+        print(f"teacher-forced top-1 agreement {agree:.4f} ({len(miss)} of {sum(len(r) for r in ref)} positions differ)")
+        sys.exit(0 if agree >= a.min_top1 else 1)
+    got = engine_tokens(a.url, ids, a.tokens)
     for p, r, g in zip(PROMPTS, ref, got):
         first = next((i for i, (x, y) in enumerate(zip(r, g)) if x != y), None)
         where = "identical" if first is None else f"first divergence at token {first}"
