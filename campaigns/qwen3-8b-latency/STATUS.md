@@ -156,3 +156,12 @@ rank-distinct inputs exact in 30/30 runs on cores 0-3 and 4-7). Ranks on cores 0
 The TP4 simulation test never compared against a reference (rank agreement and nonzero only, zero
 inputs), so the layer was never validated. Next: 1-layer TP4 NEFF on device with real layer-0 weights,
 nonzero cache and position, against a NumPy reference; then decide LNC2 for the whole engine.
+
+Changes approved by the human, 2026-12-10: the base stays at LNC1 for now (human: "we should've stayed
+on LNC1" because TP4 decode was LNC1), replacing the LNC2 main path recorded at 8c33955. LNC2 for the
+whole engine remains the next deployment direction.
+
+Next session (issue #1): compile `layers_tp4_1L` twice and compare `kernel.neff` hashes (threaded
+multi-rank tracing sharing the gpt_oss fork's block-table memo). If they differ, serialize the attention
+trace per rank, then verify: hashes equal, 1-layer sim vs NumPy < 2e-2, 1-layer device vs NumPy with real
+weights and nonzero cache and position, 36-layer tokens equal TP1. Branches: tp4-decode-wip, prefill-staged-wip.
