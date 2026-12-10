@@ -25,18 +25,21 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 
 | config | NEFFs per token | step time | floor (`usmith entitle`) |
 |---|---|---|---|
+| TP8, 8 cores, 36 layers in one NEFF, 4096-token context | 3 | 13.8 ms | 2.98 ms |
 | TP4, 4 cores, 36 layers in one NEFF, 4096-token context | 3 | 18.8 ms | 5.93 ms |
 | TP4, 4 cores, 36 layers in one NEFF, 2048-token context | 3 | 18.3 ms | 5.93 ms |
 | TP1, 1 core, 36 layers in one NEFF | 3 | 42.2 ms | 23.8 ms |
 | TP1, 1 core, one NEFF per attention / MLP | 74 | 49.6 ms | 23.8 ms |
 
-### Prefill (TP4, one NEFF per bucket, kernel time, median of 10)
+### Prefill (one NEFF per bucket)
 
-| prompt bucket | time |
-|---|---|
-| 256 tokens | 25.7 ms |
-| 1024 tokens | 88.9 ms |
-| 3584 tokens | 366.6 ms (server step p50, 35 steps) |
+| prompt bucket | TP4, 4 cores | TP8, 8 cores |
+|---|---|---|
+| 256 tokens | 25.7 ms | |
+| 1024 tokens | 88.9 ms | |
+| 3584 tokens | 366.6 ms | 214.7 ms |
+
+256 and 1024: kernel time, median of 10. 3584: server step p50 during the benchmark (35 and 46 steps).
 
 ### End to end (`usmith bench`, ISL 1024 / OSL 512, concurrency 1)
 
@@ -50,12 +53,14 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 | engine | config | time per output token p50 | TTFT p50 |
 |---|---|---|---|
 | vllm-neuron 0.24 | TP4, LNC2 (8 physical cores), older SDK | 70.9 ms | 242 ms |
+| usmith | TP8, LNC1 (8 physical cores), 4096-token context, OSL 512 | 13.8 ms (72.3 tok/s) | 216 ms |
 | usmith | TP4, LNC1 (4 physical cores), 4096-token context, OSL 512 | 18.8 ms (53.1 tok/s) | 368 ms |
 
-usmith rows: one 310 s `usmith bench` run, 31 requests (`bench/tp4_lnc1_ctx4096_isl3500_osl512.jsonl`); a 3500-word
-recall prompt returns the planted word at 2007, 3006 and 3492 tokens.
+usmith rows: one ~300 s `usmith bench` run each (TP8: 42 requests, TP4: 31;
+`bench/tp{8,4}_lnc1_ctx4096_isl3500_osl512.jsonl`). On both, a recall prompt returns a word planted at
+the start at 2007, 3006 and 3492 tokens, and TP8 layers match NumPy on every rank (STATUS).
 
-Not done yet: prefill speed at long prompts (TP8 next), chunked prefill past one bucket, the logit gate against
+Not done yet: TP8 prefill buckets below 3584, chunked prefill past one bucket, the logit gate against
 the fp32 reference, and the decode MLP gap (TACTICS T014).
 
 ## How a decode step runs on device

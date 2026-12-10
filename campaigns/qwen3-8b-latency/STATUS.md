@@ -43,6 +43,7 @@ device; activations pass between NEFFs in shared device buffers.
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
 | v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
+| v2 TP8 LNC1, 8 cores, 4096-token context, ISL 3500 / OSL 512 | da0454d | 13803 | 2981 (`usmith entitle --tp 8`) | 71.87 (1 run, 42 requests) | 0.216 (ISL 3500; prefill step 214.7 ms at C=3584) |
 
 ## Correctness checks (device against NumPy)
 | config | check | result |
@@ -55,7 +56,8 @@ device; activations pass between NEFFs in shared device buffers.
 | TP4 LNC1, 4096 context | 36 layers in the server, C=3584 | recall of a planted word at 2007, 3006, 3492 prompt tokens; greedy text unchanged vs 2048 build |
 | TP4 LNC1 prefill | production prefill NEFF, 1 layer, real layer-0 weights, 200 tokens front-padded into C=256 | next token 113665 equals NumPy top-1 on all 4 ranks; K/V rel <= 0.0050 |
 | TP8 LNC1 prefill | same check at TP8 | next token 113665 equals NumPy top-1 on all 8 ranks; K/V rel <= 0.0050 |
-| TP8 LNC1 decode | any | not checked yet |
+| TP8 LNC1 decode | 1 layer (`layers_tp4_1L` at USMITH_TP=8), nonzero cache, positions 37 and 3000 | out rel 0.0060 and 0.0054 on all 8 ranks; K write rel <= 0.0078 |
+| TP8 LNC1 decode | 36 layers in the server | greedy text identical to TP4 ("The capital of France is" -> " Paris. The capital of Italy is Rome. ...") |
 | any | logit gate vs fp32 CPU reference | fails (TP1 v0: top-1 agreement 0.824); not run at TP4 |
 
 ## Baselines (tuned)
@@ -224,3 +226,14 @@ compiles); builds now run on NVMe, one prefill compile at a time.
 Next: prefill time at long prompts. TP8 at LNC1 measured 1.5x faster prefill per layer at C=1024 (T018,
 not yet checked against NumPy): verify the layer, then a TP8 prefill NEFF; or profile the C=3584 prefill
 and attribute it against entitlement first.
+
+## 2026-12-10 TP8 at LNC1 (USMITH_TP=8, all 8 cores)
+
+TP8 decode and prefill layers match NumPy on every rank (Correctness checks above). 36-layer decode
+13.8 ms against a 2.98 ms floor; TP4 decode is 18.8 ms. Prefill at C=3584: 214.7 ms server step p50 (TP4 366.6 ms).
+`usmith bench` ISL 3500 / OSL 512, 1 run: interactivity p90 71.87 tok/s, TTFT p90 0.216 s
+(`bench/tp8_lnc1_isl3500_osl512.jsonl`). vllm-neuron 0.24 reference: TPOT 70.9 ms, TTFT 242 ms (TP4 LNC2,
+8 physical cores). Only the 3584 prefill bucket is compiled at TP8, so shorter prompts pad to 3584.
+
+Next: TP8 prefill buckets 256/1024/2048 and an ISL 1024 bench at TP8; repeat runs (3) for both configs;
+then kernel specialization (decode at 4.6x its TP8 floor; MLP first, T014).

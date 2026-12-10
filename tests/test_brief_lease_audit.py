@@ -88,7 +88,7 @@ def test_audit_floor_mentions(tmp_path):
 
 
 def test_audit_campaign_floors_consistent():
-    floors = audit.factory_floors_ms(CAMP, [("trn2-lnc1", 1), ("trn2-lnc1", 4)])
+    floors = audit.factory_floors_ms(CAMP, [("trn2-lnc1", 1), ("trn2-lnc1", 4), ("trn2-lnc1", 8)])
     docs = [ROOT / "README.md", CAMP / "STATUS.md", *ROOT.glob("engines/*/NOTES.md")]
     assert audit.check_floors(docs, floors) == []
 

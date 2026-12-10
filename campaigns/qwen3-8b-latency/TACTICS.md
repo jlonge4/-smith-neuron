@@ -108,3 +108,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: 5.93 ms decode floor at TP4
 - lesson: Serves 3500-token prompts as one 3584 chunk: TTFT p90 0.368 s, prefill step 366.6 ms (4.1x the C=1024 time; attention grows with C^2). The longer block table costs 0.5 ms per decode step. Build host-memory: models and engines in /dev/shm plus parallel prefill compiles passed the 117.9 GiB pod cap; build on NVMe, one prefill compile at a time (C=3584 trace 7.5 min, 3 GB MLIR, 16 min total).
 - evidence: `bench/tp4_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 53.04, TTFT p90 0.368 s`, `recall at 2007/3006/3492 tokens: PELICAN`
+
+## T020 [deployment] TP8 at LNC1 (USMITH_TP=8): 8 ranks, 1 KV head and 4 Q heads per rank, decode and 3584 prefill -- **kept**
+- when: 2026-12-10T18:35:35+00:00, commit `da0454d`
+- decode step ms (4096 context): 18.8 -> 13.8 (-26.6%)
+- entitlement: 2.98 ms decode floor at TP8 (usmith entitle --tp 8)
+- lesson: Same kernels as TP4 with the TP degree from USMITH_TP: nkilib squeezes the size-1 KV head axis, so caches and block tables keep their shapes. Prefill C=3584 366.6 -> 214.7 ms; ISL 3500 TTFT p90 0.368 -> 0.216 s, interactivity p90 53.0 -> 71.9 tok/s. Decode is 4.6x its floor at TP8 (3.2x at TP4): the 8-rank all-reduces and per-rank kernel overheads do not shrink with the shard.
+- evidence: `bench/tp8_lnc1_ctx4096_isl3500_osl512.jsonl`, `1-layer decode vs NumPy at pos 37/3000: rel 0.0060/0.0054, all 8 ranks`, `1-layer prefill vs NumPy: next token equals top-1 on all 8 ranks`
