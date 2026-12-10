@@ -1,6 +1,9 @@
 """The Qwen3-8B device step kernels (see engines/qwen3_8b/device.py). Neuron host only: imports nki."""
 
+from contextlib import contextmanager
+
 import nki
+import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.max.cascaded_max import cascaded_max
@@ -9,6 +12,7 @@ from nkilib.core.qkv import qkv as Q
 from nkilib.core.utils.allocator import SbufManager
 from nkilib.experimental.misc.gather import gather
 from nkilib.experimental.transformer import attention_block_tkg as A
+from nkilib.models.gpt_oss.c128_giga_kernel.core.utils import dma_names as _dm
 from nkilib.models.gpt_oss.c128_giga_kernel.core.utils.dma_names import (
     set_dma_name_scope,
 )
@@ -18,6 +22,44 @@ from nkilib.models.gpt_oss.c128_giga_kernel.experimental.trace_caches import (
 from nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer import (
     attention_block_tkg as GA,
 )
+import nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention_block_tkg as _ga_mod
+
+
+@contextmanager
+def _tp4_qk_subscope():
+    """Monkeypatch _process_head_group so Q and K norm calls use unique sub-scopes.
+
+    Within one GA.attention_block_tkg call, _QKV_processing calls _process_head_group
+    twice (Q and K).  Both issue 'norm_hidden_load' and 'norm_gamma_load' under the
+    active DMA scope, causing duplicate-name errors at TP4.
+
+    The fix: wrap each call in a sub-scope (qn_ for Q, kn_ for K) so the resulting
+    full names differ (e.g. L0_qn_norm_hidden_load vs L0_kn_norm_hidden_load).
+    After each sub-call, restore _scope and _issued directly (without calling
+    set_dma_name_scope, which would clear _issued and forget previously issued names).
+    """
+    _orig = _ga_mod._process_head_group
+    _counter = [0]
+
+    def _wrapped(*args, **kwargs):
+        outer_scope = _dm._scope
+        outer_issued = set(_dm._issued)
+        sub = "qn_" if _counter[0] % 2 == 0 else "kn_"
+        _counter[0] += 1
+        # set_dma_name_scope clears _issued; that is fine for the sub-scope
+        set_dma_name_scope(f"{outer_scope}{sub}" if outer_scope else sub)
+        try:
+            return _orig(*args, **kwargs)
+        finally:
+            # Restore outer scope directly, without clearing _issued via set_dma_name_scope
+            _dm._scope = outer_scope
+            _dm._issued = outer_issued
+
+    _ga_mod._process_head_group = _wrapped
+    try:
+        yield
+    finally:
+        _ga_mod._process_head_group = _orig
 
 from engines.qwen3_8b.device import (
     EPS,
@@ -129,6 +171,96 @@ def decoder_layer(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
     hn = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h_L{i}")
     nl.store(hn, value=nl.add(nl.load(mo.reshape((B, H))), nl.load(h2.reshape((B, H)))))
     set_dma_name_scope(None)
+    return hn
+
+
+def _tp_all_reduce(x_local, replica_group, name):
+    """Reduce x_local (private HBM) across TP ranks; return sum in private HBM.
+
+    At LNC=1 (NKI_LNC1_SHARED_HBM=1 required at compile time):
+    src must be private HBM, dst is shared_hbm.  We then copy back to
+    private HBM so downstream code can operate on it uniformly.
+    """
+    shared = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.shared_hbm)
+    ncc.all_reduce(srcs=[x_local], dsts=[shared], replica_group=replica_group, op=nl.add)
+    out = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.hbm, name=name)
+    nisa.dma_copy(dst=out, src=shared)
+    return out
+
+
+def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
+                      ln1, wqkv, q_norm, k_norm, wo, ln2, w_gate, w_up, w_down,
+                      k_cache, v_cache, replica_group):
+    """TP4 decoder layer for the all-layers mega kernel.
+
+    Weight layout per rank (see device.py shard_weights):
+      wqkv  [H, (HQ_PER_RANK + 2*HKV_PER_RANK)*D] = [4096, 1536]
+      wo    [HQ_PER_RANK*D, H]                     = [1024, 4096]
+      w_gate / w_up  [H, F//4]                     = [4096, 3072]
+      w_down  [F//4, H]                             = [3072, 4096]
+      k_cache / v_cache  [NUM_PAGES, 2, PAGE, D]
+
+    Collectives: all_reduce after o_proj and after down_proj.
+    Compile with NKI_LNC1_SHARED_HBM=1 for real cross-rank communication.
+    """
+    # Use GA.attention_block_tkg (giga kernel fork) with no DMA name scope.
+    # reset_trace_state clears memoised block-table tiles that would otherwise
+    # be re-used across layers in SBUF and return garbage.
+    # We deliberately leave the scope as None (no set_dma_name_scope call) so
+    # GA's dma_name() returns None for every DMA op.  With no user-supplied
+    # names there are no duplicate-name errors.  For TP4 multi-rank simulate,
+    # the four threads share the dma_names module globals; calling
+    # set_dma_name_scope from multiple threads concurrently would produce false
+    # duplicate errors, so we avoid it here.
+    none = GA.QuantizationType.NONE
+    reset_trace_state()
+    set_dma_name_scope(None)   # ensure no stale scope from prior layers
+    sbm = SbufManager(0, SBUF_KIB * 1024)
+    sbm.set_name_prefix(f"attn{i}_")
+
+    # Attention: rank-local QKV heads and KV cache.
+    # Returns pre-residual partial o_proj output a_rank.
+    a_rank, _k, _v = GA.attention_block_tkg(
+        h.reshape((B, 1, H)), None, True, EPS, ln1[i],
+        wqkv[i], None, none, None, None,
+        True, EPS, q_norm[i], k_norm[i],
+        cos.reshape((D // 2, B, 1)), sin.reshape((D // 2, B, 1)), True,
+        False, EPS, None, None,
+        False, block_tables, k_cache, v_cache, mask, None,
+        True, kv_rows,
+        wo[i], None, none, None, None, False,
+        False,
+        pos_ids=pos_ids, sbm=sbm,
+    )
+    # Store attention output to private HBM (a_rank may be in SBUF; nl.store/load handles both).
+    a_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm)
+    nl.store(a_priv, value=nl.load(a_rank.reshape((B, H))))
+    # All-reduce partial attention output: each rank contributed one block of Q heads.
+    a_total = _tp_all_reduce(a_priv, replica_group, f"a_L{i}")
+
+    # Attention residual: h1 = h + a_total.
+    h1 = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h1_L{i}")
+    nl.store(h1, value=nl.add(nl.load(h.reshape((B, H))), nl.load(a_total)))
+
+    # MLP: rank-local sharded weights, no residual connection.
+    mlp_sbm = SbufManager(0, SBUF_KIB * 1024)
+    mlp_sbm.set_name_prefix(f"mlp{i}_")
+    mo_out = M.mlp(
+        h1.reshape((B, 1, H)), w_gate[i], w_up[i], w_down[i], ln2[i],
+        fused_add_tensor=None, store_fused_add_result=False,
+        normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm,
+    )
+    # M.mlp may return a single tensor or a list; extract the first element.
+    mo_rank = mo_out[0] if isinstance(mo_out, (list, tuple)) else mo_out
+    # Store MLP output to private HBM (mo_rank may be in SBUF; nl.store/load handles both).
+    mo_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm)
+    nl.store(mo_priv, value=nl.load(mo_rank.reshape((B, H))))
+    # All-reduce partial MLP output.
+    mo_total = _tp_all_reduce(mo_priv, replica_group, f"mo_L{i}")
+
+    # MLP residual: hn = h1 + mo_total.
+    hn = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h_L{i}")
+    nl.store(hn, value=nl.add(nl.load(h1), nl.load(mo_total)))
     return hn
 
 

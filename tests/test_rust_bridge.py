@@ -95,6 +95,38 @@ def test_export_staged_manifest(tmp_path):
         export_staged(tmp_path, {}, {}, {}, neffs={}, calls=calls, layout={})
 
 
+def test_export_staged_ranks_validation(tmp_path):
+    """export_staged raises ValueError when a call's ranks field != manifest tp."""
+    from usmith.runtime.export import export_staged
+    w = {"embed": np.zeros((2, 3), dtype=np.float32)}
+    neffs = {"prep": "neff/prep.neff", "head": "neff/head.neff"}
+    layout = {"page_size": 2, "num_pages": 4, "max_pages_per_seq": 2}
+    dtypes = {"embed": "fp32"}
+    state: dict = {}
+    # ranks=0 (omitted) is always valid regardless of tp
+    calls_no_ranks = [{"neff": "prep", "bind": {}}, {"neff": "head", "bind": {"output_0": "next_tokens"}}]
+    export_staged(tmp_path, w, dtypes, state, neffs=neffs, calls=calls_no_ranks, layout=layout, tp=1)
+    # ranks equal to tp is valid
+    calls_ranks_ok = [{"neff": "prep", "ranks": 4, "bind": {}},
+                      {"neff": "head", "ranks": 4, "bind": {"output_0": "next_tokens"}}]
+    export_staged(tmp_path, w, dtypes, state, neffs=neffs, calls=calls_ranks_ok, layout=layout, tp=4,
+                  extra_rank_weights=[w, w, w])
+    # ranks != tp must raise
+    calls_bad = [{"neff": "prep", "ranks": 1, "bind": {}},
+                 {"neff": "head", "ranks": 1, "bind": {"output_0": "next_tokens"}}]
+    with pytest.raises(ValueError, match="ranks=1"):
+        export_staged(tmp_path, w, dtypes, state, neffs=neffs, calls=calls_bad, layout=layout, tp=4,
+                      extra_rank_weights=[w, w, w])
+
+
+def test_calls_mega_tp4_has_ranks():
+    """calls_mega_tp4 and calls_split_tp4 include ranks=TP4 on every call."""
+    from engines.qwen3_8b.device import TP4, calls_mega_tp4, calls_split_tp4
+    for calls, name in [(calls_mega_tp4(), "mega"), (calls_split_tp4(), "split")]:
+        for c in calls:
+            assert c.get("ranks") == TP4, f"{name} call '{c['neff']}' missing ranks=TP4"
+
+
 def test_qwen3_device_calls_chain():
     from engines.qwen3_8b import device as dv
     calls = dv.calls()

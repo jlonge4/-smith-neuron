@@ -49,6 +49,10 @@ pub struct CallSpec {
     pub neff: String,
     #[serde(default)]
     pub bind: HashMap<String, String>,
+    /// Number of TP ranks for this call (0 = use the manifest's top-level `tp`).
+    /// Must equal the manifest `tp` when non-zero; mismatches are caught at export time.
+    #[serde(default)]
+    pub ranks: usize,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +111,7 @@ pub fn plans(
                 let nk = format!("program:{k}");
                 neffs.insert(nk.clone(), path.clone());
                 let bind = spec.outputs.iter().map(|o| (o.neff_name.clone(), o.name.clone())).collect();
-                vec![CallSpec { neff: nk, bind }]
+                vec![CallSpec { neff: nk, bind, ranks: 0 }]
             }
             (None, false) => spec.calls.clone(),
             _ => bail!("program {k}: give exactly one of `neff` or `calls`"),

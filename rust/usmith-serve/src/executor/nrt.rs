@@ -395,10 +395,15 @@ fn load_program(
     };
     for (ci, call) in plan.calls.iter().enumerate() {
         let what = || format!("{key} call {ci} ({})", call.neff);
+        // Per-call TP: use call.ranks when set, else fall back to the global tp.
+        let call_tp = if call.ranks > 0 { call.ranks } else { tp };
+        if call_tp != tp {
+            bail!("{}: call {} ranks={} differs from manifest tp={}", key, call.neff, call_tp, tp);
+        }
         let mut ranks = Vec::with_capacity(tp);
         for (r, res) in resident.iter().enumerate() {
             let vnc = start_core + r as i32;
-            let mut ln = LoadedNeff::open(&neffs[&call.neff], vnc, r, tp).with_context(what)?;
+            let mut ln = LoadedNeff::open(&neffs[&call.neff], vnc, r, call_tp).with_context(what)?;
             let target = |t: &TensorInfo| {
                 let base = t.name.strip_suffix(MUST_ALIAS_SUFFIX).unwrap_or(&t.name);
                 staged::resolve(call, base, |n| res.contains_key(n), paged)
