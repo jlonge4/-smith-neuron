@@ -86,7 +86,7 @@ fn rust_engine(campaign: &str, reqs: &[(Vec<i32>, usize)]) -> (Vec<Vec<i32>>, se
         info.decode_buckets,
         info.prefill_buckets,
         None,
-        None,
+        vec![],
     );
     for (p, m) in reqs {
         e.submit(p.clone(), *m, true, None).unwrap();

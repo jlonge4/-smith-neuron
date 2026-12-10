@@ -1,0 +1,79 @@
+"""Interactive multi-turn chat with a local usmith-serve (Qwen3 chat template, thinking off, greedy).
+
+    python scripts/chat.py [--url http://127.0.0.1:8040] [--max-tokens 512]
+
+Replies stream token by token. Commands: /reset clears the history, /quit exits.
+"""
+
+import argparse
+import json
+import time
+import urllib.request
+
+
+def prompt(hist):
+    p = "".join(f"<|im_start|>{role}\n{text}<|im_end|>\n" for role, text in hist)
+    return p + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+def stream(url, text, max_tokens):
+    """Yield text pieces as the server produces them; returns (n_tokens, ttft_s, total_s) via StopIteration."""
+    body = json.dumps({"prompt": text, "max_tokens": max_tokens, "temperature": 0, "stream": True}).encode()
+    req = urllib.request.Request(f"{url}/v1/completions", data=body, headers={"Content-Type": "application/json"})
+    t0, ttft, n = time.time(), None, 0
+    with urllib.request.urlopen(req, timeout=900) as r:
+        for line in r:
+            line = line.decode().strip()
+            if not line.startswith("data:") or line.endswith("[DONE]"):
+                continue
+            d = json.loads(line[5:])
+            if "error" in d:
+                raise RuntimeError(d["error"])
+            piece = d["choices"][0].get("text", "")
+            n += 1
+            if ttft is None:
+                ttft = time.time() - t0
+            yield piece
+    return n, ttft or 0.0, time.time() - t0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--url", default="http://127.0.0.1:8040")
+    ap.add_argument("--max-tokens", type=int, default=512)
+    a = ap.parse_args()
+    hist = []
+    while True:
+        try:
+            msg = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not msg:
+            continue
+        if msg == "/quit":
+            break
+        if msg == "/reset":
+            hist.clear()
+            print("(history cleared)")
+            continue
+        hist.append(("user", msg))
+        print("\nqwen> ", end="", flush=True)
+        reply, gen = [], stream(a.url, prompt(hist), a.max_tokens)
+        try:
+            while True:
+                piece = next(gen)
+                reply.append(piece)
+                print(piece, end="", flush=True)
+        except StopIteration as done:
+            n, ttft, total = done.value
+        except Exception as e:  # noqa: BLE001  keep the session alive on a failed request
+            hist.pop()
+            print(f"\n(request failed: {e})")
+            continue
+        hist.append(("assistant", "".join(reply).strip()))
+        tpot = (total - ttft) / max(n - 1, 1) * 1000
+        print(f"\n[{n} tokens, first token {ttft * 1000:.0f} ms, {tpot:.1f} ms/token after]")
+
+
+if __name__ == "__main__":
+    main()

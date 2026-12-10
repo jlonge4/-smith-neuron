@@ -122,7 +122,7 @@ async fn main() -> Result<()> {
         info.decode_buckets.clone(),
         info.prefill_buckets.clone(),
         a.max_running,
-        info.eos_id,
+        info.eos_id.clone(),
     );
     let log = engine.log.clone();
     let (tx, rx) = mpsc::channel::<Cmd>();

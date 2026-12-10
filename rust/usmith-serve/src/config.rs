@@ -23,5 +23,40 @@ pub struct ModelInfo {
     pub decode_buckets: Vec<usize>,
     pub prefill_buckets: Vec<usize>,
     pub vocab: Option<usize>,
-    pub eos_id: Option<i32>,
+    /// End-of-sequence token ids: null, one id, or a list (Qwen3 ends a turn with <|im_end|> and may
+    /// also emit <|endoftext|>; generation stops on any of them).
+    #[serde(default, deserialize_with = "eos_ids")]
+    pub eos_id: Vec<i32>,
+}
+
+pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(i32),
+        Many(Vec<i32>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => vec![],
+        Some(OneOrMany::One(i)) => vec![i],
+        Some(OneOrMany::Many(v)) => v,
+    })
+}
+
+#[cfg(test)]
+mod eos_tests {
+    #[derive(serde::Deserialize)]
+    struct T {
+        #[serde(default, deserialize_with = "super::eos_ids")]
+        eos_id: Vec<i32>,
+    }
+
+    #[test]
+    fn eos_id_accepts_null_one_or_many() {
+        let p = |s: &str| serde_json::from_str::<T>(s).unwrap().eos_id;
+        assert_eq!(p(r#"{"eos_id": null}"#), Vec::<i32>::new());
+        assert_eq!(p(r#"{}"#), Vec::<i32>::new());
+        assert_eq!(p(r#"{"eos_id": 151645}"#), vec![151645]);
+        assert_eq!(p(r#"{"eos_id": [151645, 151643]}"#), vec![151645, 151643]);
+    }
 }

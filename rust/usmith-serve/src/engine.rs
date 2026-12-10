@@ -159,7 +159,7 @@ pub struct Engine {
     decode_buckets: Vec<usize>,
     prefill_buckets: Vec<usize>,
     max_running: usize,
-    eos_id: Option<i32>,
+    eos_id: Vec<i32>,
     pages: PageAllocator,
     waiting: VecDeque<Request>,
     running: Vec<Request>,
@@ -187,7 +187,7 @@ impl Engine {
         mut decode_buckets: Vec<usize>,
         mut prefill_buckets: Vec<usize>,
         max_running: Option<usize>,
-        eos_id: Option<i32>,
+        eos_id: Vec<i32>,
     ) -> Self {
         decode_buckets.sort_unstable();
         prefill_buckets.sort_unstable();
@@ -271,12 +271,12 @@ impl Engine {
     }
 
     /// Append a token; returns true if the request is now finished.
-    fn emit(eos_id: Option<i32>, r: &mut Request, tok: i32) -> bool {
+    fn emit(eos_id: &[i32], r: &mut Request, tok: i32) -> bool {
         r.output.push(tok);
         if let Some(s) = &r.sink {
             let _ = s.send(Event::Token(tok));
         }
-        r.output.len() >= r.max_tokens || (!r.ignore_eos && eos_id == Some(tok))
+        r.output.len() >= r.max_tokens || (!r.ignore_eos && eos_id.contains(&tok))
     }
 
     fn finish(&mut self, mut r: Request) {
@@ -348,7 +348,7 @@ impl Engine {
         r.prefilled += n;
         if r.prefilled == r.prompt.len() {
             let mut r = self.waiting.pop_front().unwrap();
-            if Self::emit(self.eos_id, &mut r, out[0]) {
+            if Self::emit(&self.eos_id, &mut r, out[0]) {
                 self.finish(r);
             } else {
                 self.running.push(r);
@@ -414,7 +414,7 @@ impl Engine {
         // order (same as Python), then leave `running` with order preserved.
         let mut finished = Vec::new();
         for (j, &idx) in batch.iter().enumerate() {
-            if Self::emit(self.eos_id, &mut self.running[idx], nxt[j]) {
+            if Self::emit(&self.eos_id, &mut self.running[idx], nxt[j]) {
                 finished.push(idx);
             }
         }
@@ -548,7 +548,14 @@ mod tests {
     fn engine(decode: Vec<usize>, prefill: Vec<usize>) -> (Engine, Calls) {
         let log = Arc::new(StdMutex::new(Vec::new()));
         (
-            Engine::new(Box::new(Fake { log: log.clone() }), lay(), decode, prefill, None, None),
+            Engine::new(
+                Box::new(Fake { log: log.clone() }),
+                lay(),
+                decode,
+                prefill,
+                None,
+                vec![],
+            ),
             log,
         )
     }
@@ -608,7 +615,7 @@ mod tests {
     fn eos_stops_when_not_ignored() {
         let log = Arc::new(StdMutex::new(Vec::new()));
         // prompt [5]: prefill emits (5*7+0+1)%97 = 36; set EOS to 36.
-        let mut e = Engine::new(Box::new(Fake { log }), lay(), vec![1], vec![4], None, Some(36));
+        let mut e = Engine::new(Box::new(Fake { log }), lay(), vec![1], vec![4], None, vec![36]);
         e.submit(vec![5], 10, false, None).unwrap();
         e.run_until_idle(100).unwrap();
         assert_eq!(e.completed[0].1, vec![36]);

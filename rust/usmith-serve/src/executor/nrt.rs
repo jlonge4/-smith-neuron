@@ -351,7 +351,8 @@ struct Manifest {
     decode_buckets: Vec<usize>,
     prefill_buckets: Vec<usize>,
     vocab: Option<usize>,
-    eos_id: Option<i32>,
+    #[serde(default, deserialize_with = "crate::config::eos_ids")]
+    eos_id: Vec<i32>,
     tokenizer: Option<String>,
     #[serde(default)]
     neffs: HashMap<String, String>,

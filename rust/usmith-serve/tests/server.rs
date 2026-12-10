@@ -30,7 +30,7 @@ fn app() -> (axum::Router, mpsc::Sender<Cmd>) {
         num_pages: 64,
         max_pages_per_seq: 8,
     };
-    let e = Engine::new(Box::new(Counter), lay.clone(), vec![1, 2, 4], vec![4, 8], None, None);
+    let e = Engine::new(Box::new(Counter), lay.clone(), vec![1, 2, 4], vec![4, 8], None, vec![]);
     let log = e.log.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || e.serve(rx));

@@ -523,9 +523,16 @@ def build_split_tp4(model_path, out, reuse_neffs=False):
 
 
 def _eos(model_path):
-    import json
-    e = json.loads((Path(model_path) / "config.json").read_text()).get("eos_token_id")
-    return e[0] if isinstance(e, list) else e
+    """All end-of-sequence ids: generation_config.json lists both <|im_end|> and <|endoftext|> for Qwen3;
+    the engine stops on any of them."""
+    ids = []
+    for f in ("generation_config.json", "config.json"):
+        p = Path(model_path) / f
+        e = json.loads(p.read_text()).get("eos_token_id") if p.exists() else None
+        for i in e if isinstance(e, list) else [e]:
+            if i is not None and i not in ids:
+                ids.append(i)
+    return ids or None
 
 
 def build(model_path, out, reuse_neffs=False, mode="mega"):

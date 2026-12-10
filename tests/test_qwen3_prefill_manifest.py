@@ -27,3 +27,10 @@ def test_add_prefill_replaces_old_prefill_programs():
     m["programs"]["prefill:64"] = {"same_as": "decode:1"}
     out = dev.add_prefill_tp4(m, buckets=(256,))
     assert "prefill:64" not in out["programs"] and out["prefill_buckets"] == [1, 256]
+
+
+def test_eos_lists_every_end_token(tmp_path):
+    import json
+    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": [151645, 151643]}))
+    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 151645}))
+    assert dev._eos(tmp_path) == [151645, 151643]
