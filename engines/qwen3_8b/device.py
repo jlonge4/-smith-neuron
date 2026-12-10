@@ -47,8 +47,9 @@ HKV_PER_RANK = HKV // TP4
 # (max, index). USMITH_HEAD_TP=0 restores head (every rank reads the full lm_head). Read at import like USMITH_TP.
 HEAD_TP = TP4 > 1 and os.environ.get("USMITH_HEAD_TP", "1") == "1"
 HEAD_PART = "head_tp" if HEAD_TP else "head"
-# USMITH_FUSED_STEP=1 (with head_tp): build-tp4 compiles prep + 36 layers + head_tp as one NEFF (step_tp).
-FUSED_STEP = HEAD_TP and os.environ.get("USMITH_FUSED_STEP", "0") == "1"
+# With head_tp, build-tp4 compiles prep + 36 layers + head_tp as one NEFF (step_tp); USMITH_FUSED_STEP=0 keeps
+# the three-NEFF step.
+FUSED_STEP = HEAD_TP and os.environ.get("USMITH_FUSED_STEP", "1") == "1"
 
 # TP4 KV-cache layout: attention_block_tkg auto-halves block_length from 32 to 16 at this
 # context budget, so we use PAGE=16 from the start to keep the host and NEFF in sync.

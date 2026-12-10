@@ -88,6 +88,25 @@ def test_head_tp_shards_lm_head():
     assert run(off, USMITH_HEAD_TP="0") == ["head", "head", "['lm_head']"]
 
 
+def test_step_tp_one_call():
+    """The fused TP decode step is one call whose signature is prep inputs, step inputs, layer weights, caches,
+    head inputs; the example args follow the same order and per-rank shapes."""
+    import os
+    import subprocess
+    import sys
+
+    code = ("from engines.qwen3_8b import device as d; import json; "
+            "src = d.step_source_tp(2); sig = src.split('def step_tp(')[1].split(')')[0].split(', '); "
+            "a = d.example_args_step_tp(2); "
+            "print(json.dumps([d.FUSED_STEP, len(d.calls_step_tp()), sig[:5], sig[-3:], len(sig) == len(a), "
+            "list(a[sig.index('lm_head_shard')].shape), list(a[sig.index('w_down')].shape)]))")
+    out = subprocess.run([sys.executable, "-c", code], env={**os.environ, "USMITH_TP": "8"}, capture_output=True,
+                         text=True, check=True).stdout
+    import json
+    assert json.loads(out) == [True, 1, ["tokens", "positions", "embed", "cos_table", "sin_table"],
+                               ["norm", "lm_head_shard", "vocab_base"], True, [4096, 151936 // 8], [2, 1536, 4096]]
+
+
 def test_decode_batch_from_env():
     """USMITH_DECODE_B sizes the decode rows and the KV pool; without decode:1 there is no prefill:1."""
     import json
