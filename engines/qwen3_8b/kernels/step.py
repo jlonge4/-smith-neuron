@@ -281,7 +281,7 @@ def _layer_sbms():
     return SbufManager(0, top), SbufManager(0, top)
 
 
-AR_SBUF = os.environ.get("USMITH_AR_SBUF", "0") == "1"  # all-reduce on SBUF tiles instead of HBM buffers
+AR_SBUF = os.environ.get("USMITH_AR_SBUF", "1") == "1"  # all-reduce on SBUF tiles; USMITH_AR_SBUF=0 uses HBM buffers
 
 
 def _tp_all_reduce(x_local, replica_group, name):
