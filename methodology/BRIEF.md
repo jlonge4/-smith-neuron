@@ -28,7 +28,10 @@ READ: CLAUDE.md, methodology/LOOP.md, methodology/DEVICE.md (facts and rules), t
    relative: max |out - ref| / max |ref| <= 2e-2 for bf16 over one layer. An absolute tolerance near the
    output's own scale passes wrong kernels (a 77% error passed an absolute 0.5, 2026-12-10). Every input
    that changes the output (weights, KV cache, positions) is nonzero. A test passes only if that
-   comparison passes. An exception is a failure. Never time a kernel in another mode (decode for prefill)
+   comparison passes. When it fails, localize the error with `nl.device_print(prefix, tile)`, which
+   prints immediately under `nki.simulate`: print every intermediate between library calls (per rank for
+   multi-rank kernels), compare each with the same NumPy intermediate, and fix the first stage over
+   tolerance. To print inside a library kernel, vendor a copy. An exception is a failure. Never time a kernel in another mode (decode for prefill)
    and add it to a total.
 3. **Compile and measure** on device: the same measurement as step 1.
 4. **Attribute** a 1-layer profile before and after with `usmith attribute`. Explain the result
