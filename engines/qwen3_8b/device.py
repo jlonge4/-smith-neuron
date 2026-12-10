@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -575,6 +576,54 @@ def build(model_path, out, reuse_neffs=False, mode="mega"):
     print(f"wrote {out}/manifest.json ({mode}): {len(m['resident'])} resident tensors, {n} calls per step")
 
 
+PREFILL_BUCKETS_TP4 = (256, 1024, 2048)  # one chunk per prompt: the largest bucket is the whole context
+
+
+def prefill_program_tp4(bucket):
+    """Manifest program for one TP4 prefill bucket: a single NEFF (embed, 36 layers, last-row head) that
+    writes the same resident KV caches as decode and returns the next token."""
+    return {"calls": [{"neff": f"prefill_{bucket}", "ranks": TP4,
+                       "bind": {**{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")},
+                                "output_0": "next_tokens"}}],
+            "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}}
+
+
+def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4) -> dict:
+    """Point the manifest's prefill buckets at the prefill NEFFs (neff/prefill_<C>/kernel.neff). Decode
+    programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF."""
+    m = dict(manifest)
+    m["neffs"] = {**m["neffs"], **{f"prefill_{b}": f"neff/prefill_{b}/kernel.neff" for b in buckets}}
+    progs = {k: v for k, v in m["programs"].items() if not k.startswith("prefill:") or k == "prefill:1"}
+    progs.update({f"prefill:{b}": prefill_program_tp4(b) for b in buckets})
+    m["programs"] = progs
+    m["prefill_buckets"] = sorted({1, *buckets})
+    return m
+
+
+def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS):
+    """Compile the TP4 prefill NEFF for one bucket into out_dir (NKI_ARTIFACTS_DIR must be out_dir)."""
+    import importlib.util
+
+    import nki
+
+    from .kernels import prefill_tp4 as P
+    src = Path(out_dir) / "prefill_kernel.py"
+    src.write_text(P.prefill_source(bucket, n_layers, TP4, V))
+    spec = importlib.util.spec_from_file_location(f"qwen3_prefill_{bucket}_kernel", src)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {src}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    args = P.example_args(bucket, n_layers, TP4, V)
+    try:
+        getattr(nki, "multi_rank_execute")(mod.prefill, world_size=TP4,  # noqa: B009
+                                           per_rank_inputs=[(args, {}) for _ in range(TP4)])
+    except ImportError as e:
+        if not (Path(out_dir) / "kernel.neff").exists():
+            raise
+        print(f"compiled prefill_{bucket} ({e.__cause__ or e})")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -595,8 +644,18 @@ def main(argv=None):
     s.add_argument("--model-path", required=True)
     s.add_argument("-o", "--out", required=True)
     s.add_argument("--reuse-neffs", action="store_true")
+    pc = sub.add_parser("compile-prefill-tp4")
+    pc.add_argument("bucket", type=int)
+    pc.add_argument("out")
+    pm = sub.add_parser("add-prefill-tp4", help="add prefill programs to an existing TP4 manifest")
+    pm.add_argument("manifest")
     a = ap.parse_args(argv)
-    if a.cmd == "compile":
+    if a.cmd == "compile-prefill-tp4":
+        compile_prefill_tp4(a.out, a.bucket)
+    elif a.cmd == "add-prefill-tp4":
+        mp = Path(a.manifest)
+        mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text())), indent=1))
+    elif a.cmd == "compile":
         compile_part(a.part, a.out, tp=a.tp)
     elif a.cmd == "build-tp4":
         model = a.model_path
