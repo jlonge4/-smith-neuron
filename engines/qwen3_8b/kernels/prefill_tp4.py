@@ -12,19 +12,20 @@ import os
 from contextlib import contextmanager
 
 import ml_dtypes
-import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 import nkilib.core.mlp.mlp_cte.basic.mlp_cte_basic as _mcb
 import numpy as np
 from nkilib.core.attention.attention_cte import attention_cte
+from nkilib.core.max.cascaded_max import cascaded_max
 from nkilib.core.mlp import mlp as M
 from nkilib.core.output_projection.output_projection_cte import output_projection_cte
 from nkilib.core.qkv.qkv import NormType, QKVOutputLayout
 from nkilib.core.qkv.qkv import qkv as nk_qkv
 from nkilib.core.utils.allocator import SbufManager
 from nkilib.core.utils.common_types import QKNormConfig
+from nkilib.experimental.misc.gather import gather
 
 from engines.qwen3_8b.kernels.step import _private_shared_hbm
 
@@ -54,9 +55,24 @@ def _prefill_trace_patches():
         nl.ndarray = _orig_ndarray
 
 
-C, NL = int(os.environ.get("C", "1024")), int(os.environ.get("NL", "36"))
-H, HQ, HKV, D, F, EPS, PAGE, NP, TP = 4096, 8, 2, 128, 3072, 1e-6, 16, 257, 4
-TH = HQ + 2 * HKV
+TP = 4
+H, D, EPS, PAGE, NP = 4096, 128, 1e-6, 16, 257
+C = NL = HQ = HKV = F = TH = V = 0
+
+
+def configure(c: int, n_layers: int = 36, tp: int = TP, vocab: int = 151936):
+    """Set the chunk length, layer count, TP degree and vocab the kernel is traced for (one per process)."""
+    global C, NL, TP, HQ, HKV, F, TH, V
+    C, NL, TP, V = c, n_layers, tp, vocab
+    HQ, HKV, F = 32 // tp, 8 // tp, 12288 // tp
+    TH = HQ + 2 * HKV
+
+
+configure(
+    int(os.environ.get("C", "1024")),
+    int(os.environ.get("NL", "36")),
+    int(os.environ.get("TP", "4")),
+)
 
 
 def priv(x, name):
@@ -86,7 +102,7 @@ def split_qkv(i, qkv_out, kv_rows, k_cache, v_cache):
             rows = nl.ndarray((128, 1), dtype=kv_rows.dtype, buffer=nl.sbuf)
             nisa.dma_copy(
                 dst=rows,
-                src=kv_rows.ap(pattern=[[1, 128], [1, 1]], offset=g * C + t * 128),
+                src=kv_rows.ap(pattern=[[HKV, 128], [1, 1]], offset=t * 128 * HKV + g),
             )
             for col, dst, flat in (
                 ((HQ + g) * D, kh, kf),
@@ -121,6 +137,7 @@ def _layer(
     cp,
     sp,
     kv_rows,
+    bounds,
     ln1,
     wqkv,
     q_norm,
@@ -172,6 +189,8 @@ def _layer(
             tp_out=True,
             cache_softmax=False,
             softmax_dtype="float32",
+            bound_min=bounds[0],
+            bound_max=bounds[1],
         )
         o = output_projection_cte(attention=attn.reshape((1, HQ, D, C)), weight=wo[i])
         o = o[0] if isinstance(o, (list, tuple)) else o
@@ -206,12 +225,76 @@ def _layer(
     return hn
 
 
-@nki.jit
-def prefill_layers_tp4(
-    x,
-    cos,
-    sin,
+def attention_bounds(positions_f32):
+    """Per-row KV range [i - pos_i, i + 1) for attention_cte, shape [HQ, C, 1] each. The engine front-pads a
+    chunk (pad rows carry the chunk's first position), so real row i (position pos_i, chunk start 0) must skip
+    the i - pos_i pad rows before it; pad rows attend only themselves."""
+    lo = nl.ndarray((HQ, C, 1), dtype=nl.float32, buffer=nl.hbm, name="bound_min")
+    hi = nl.ndarray((HQ, C, 1), dtype=nl.float32, buffer=nl.hbm, name="bound_max")
+    for t in range(C // 128):
+        r0, r1 = t * 128, (t + 1) * 128
+        idx_i = nl.ndarray((128, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.iota(dst=idx_i, pattern=[[0, 1]], offset=r0, channel_multiplier=1)
+        idx = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=idx, src=idx_i)
+        pos = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(
+            dst=pos, src=positions_f32.ap(pattern=[[1, 128], [1, 1]], offset=r0)
+        )
+        lo_t = nl.subtract(idx, pos)
+        hi_t = nl.add(idx, 1.0)
+        for hq in range(HQ):
+            nl.store(lo[hq, r0:r1, 0:1], value=lo_t)
+            nl.store(hi[hq, r0:r1, 0:1], value=hi_t)
+    return lo, hi
+
+
+def embed_and_rope(tokens, positions, embed, cos_table, sin_table):
+    """x [1, C, H] from the embedding table; cos/sin [1, C, D] with the half table repeated (HF rotate_half)."""
+    with _private_shared_hbm():
+        x = gather(embed, 0, tokens)
+        ch = gather(cos_table, 0, positions)
+        sh = gather(sin_table, 0, positions)
+    xp = nl.ndarray((1, C, H), dtype=embed.dtype, buffer=nl.hbm, name="x_embed")
+    nisa.dma_copy(dst=xp.reshape((C, H)), src=x.reshape((C, H)))
+    out = []
+    for half, name in ((ch, "cos_full"), (sh, "sin_full")):
+        full = nl.ndarray((1, C, D), dtype=cos_table.dtype, buffer=nl.hbm, name=name)
+        f2 = full.reshape((C, D))
+        nisa.dma_copy(dst=f2[0:C, 0 : D // 2], src=half.reshape((C, D // 2)))
+        nisa.dma_copy(dst=f2[0:C, D // 2 : D], src=half.reshape((C, D // 2)))
+        out.append(full)
+    return xp, out[0], out[1]
+
+
+def last_row_head(h, norm, lm_head):
+    """Greedy next token from the chunk's last row (the engine front-pads, so the last row is the last token)."""
+    xl = nl.ndarray((1, H), dtype=h.dtype, buffer=nl.hbm, name="head_x")
+    nisa.dma_copy(dst=xl, src=h.reshape((C, H))[C - 1 : C, 0:H])
+    with _private_shared_hbm():
+        logits = nk_qkv(
+            xl.reshape((1, 1, H)),
+            lm_head,
+            fused_norm_type=NormType.RMS_NORM,
+            gamma_norm_weights=norm,
+            norm_eps=EPS,
+        )
+        _vals, idx = cascaded_max(logits.reshape((1, V)))
+    out = nl.ndarray(idx.shape, dtype=idx.dtype, buffer=nl.shared_hbm)
+    nl.store(out, value=nl.load(idx))
+    return out
+
+
+def forward(
+    tokens,
+    positions,
+    positions_f32,
     kv_rows,
+    embed,
+    cos_table,
+    sin_table,
+    norm,
+    lm_head,
     ln1,
     wqkv,
     q_norm,
@@ -224,8 +307,10 @@ def prefill_layers_tp4(
     k_caches,
     v_caches,
 ):
+    """One prefill chunk through all layers; returns the next token. Caches are updated in place."""
     group = ncc.ReplicaGroup([list(range(TP))])
-    h, cp, sp = priv(x, "h_in"), priv(cos, "cp"), priv(sin, "sp")
+    h, cp, sp = embed_and_rope(tokens, positions, embed, cos_table, sin_table)
+    bounds = attention_bounds(positions_f32)
     with _prefill_trace_patches():
         for i in range(NL):
             h = layer(
@@ -234,6 +319,7 @@ def prefill_layers_tp4(
                 cp,
                 sp,
                 kv_rows,
+                bounds,
                 ln1,
                 wqkv,
                 q_norm,
@@ -247,19 +333,71 @@ def prefill_layers_tp4(
                 v_caches[i],
                 group,
             )
-    out = nl.ndarray((1, C, H), dtype=x.dtype, buffer=nl.shared_hbm)
-    nisa.dma_copy(dst=out, src=h)
-    return out, k_caches, v_caches
+    return last_row_head(h, norm, lm_head)
 
 
-if __name__ == "__main__":
+ARGS = (
+    "tokens",
+    "positions",
+    "positions_f32",
+    "kv_rows",
+    "embed",
+    "cos_table",
+    "sin_table",
+    "norm",
+    "lm_head",
+    "ln1",
+    "wqkv",
+    "q_norm",
+    "k_norm",
+    "wo",
+    "ln2",
+    "w_gate",
+    "w_up",
+    "w_down",
+)
+
+
+def prefill_source(c: int, n_layers: int, tp: int = TP, vocab: int = 151936) -> str:
+    """Source of the prefill kernel for one bucket: each layer's KV cache is its own argument (k_cache_<i>,
+    v_cache_<i>) so the engine binds the same resident caches as decode. Generated because NKI kernels take
+    no variadic or list arguments."""
+    caches = [f"{k}_{i}" for k in ("k_cache", "v_cache") for i in range(n_layers)]
+    ks, vs = caches[:n_layers], caches[n_layers:]
+    return "\n".join(
+        [
+            "# AUTO-GENERATED by engines.qwen3_8b.kernels.prefill_tp4.prefill_source; do not edit.",
+            "import nki",
+            "from engines.qwen3_8b.kernels import prefill_tp4 as P",
+            "",
+            f"P.configure({c}, {n_layers}, {tp}, {vocab})",
+            "",
+            "",
+            "@nki.jit",
+            f"def prefill({', '.join((*ARGS, *caches))}):",
+            f"    out = P.forward({', '.join(ARGS)}, [{', '.join(ks)}], [{', '.join(vs)}])",
+            f"    return (out, {', '.join(caches)})",
+            "",
+        ]
+    )
+
+
+def example_args(c: int, n_layers: int, tp: int = TP, vocab: int = 151936):
+    """Zero arrays in the prefill kernel's argument order (per-rank shapes), for compiling."""
+    configure(c, n_layers, tp, vocab)
     bf, z = ml_dtypes.bfloat16, np.zeros
-    cache = z((NL, NP, HKV, PAGE, D), bf)
-    args = (
-        z((1, C, H), bf),
-        z((1, C, D), bf),
-        z((1, C, D), bf),
-        z((HKV * C, 1), np.uint32),
+    cache = z((NP, HKV, PAGE, D), bf)
+    max_pos = 2048
+    return (
+        z(C, np.int32),
+        z(C, np.int32),
+        z(C, np.float32),
+        z((C * HKV, 1), np.uint32),
+        z((V, H), bf),
+        z((max_pos, D // 2), bf),
+        z((max_pos, D // 2), bf),
+        z((1, H), bf),
+        z((H, V), bf),
         z((NL, 1, H), bf),
         z((NL, H, TH * D), bf),
         z((NL, 1, D), bf),
@@ -269,14 +407,5 @@ if __name__ == "__main__":
         z((NL, H, F), bf),
         z((NL, H, F), bf),
         z((NL, F, H), bf),
-        cache,
-        cache.copy(),
+        *[cache.copy() for _ in range(2 * NL)],
     )
-    try:
-        nki.multi_rank_execute(
-            prefill_layers_tp4,
-            world_size=TP,
-            per_rank_inputs=[(args, {}) for _ in range(TP)],
-        )
-    except ImportError as e:
-        print("compiled", e)
