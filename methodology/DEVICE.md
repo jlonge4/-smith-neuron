@@ -15,6 +15,7 @@ under open questions.
 | `nki.execute` writes `$NKI_ARTIFACTS_DIR/kernel.neff`, then raises ImportError because nrtpy is not in the image. That is expected: the Rust `nrt` executor runs the NEFF. | every compile |
 | NKI parses kernel source from a file. A generated kernel (for example one with a per-layer argument list) must be written to a `.py` file and imported. | `device.py:layers_source` |
 | libnrt refuses a collective NEFF unless `NEURON_RT_ROOT_COMM_ID` is set. On one node use `127.0.0.1:<port>`. | commit d8918d5 |
+| One engine process has one LNC setting (`NEURON_LOGICAL_NC_CONFIG`): every NEFF it loads (prefill and decode) must be compiled at that LNC. | engine design |
 | Each NEFF launch per step costs time: merging a step's NEFFs into fewer launches is a direction to measure (one campaign saved 0.1 ms per launch removed). | campaign TACTICS |
 
 ## Entitlement on the host you run on
