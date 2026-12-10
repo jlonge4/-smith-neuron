@@ -281,6 +281,9 @@ def _layer_sbms():
     return SbufManager(0, top), SbufManager(0, top)
 
 
+AR_SBUF = os.environ.get("USMITH_AR_SBUF", "0") == "1"  # all-reduce on SBUF tiles instead of HBM buffers
+
+
 def _tp_all_reduce(x_local, replica_group, name):
     """Reduce x_local (private HBM) across TP ranks; return sum in private HBM.
 
@@ -288,10 +291,23 @@ def _tp_all_reduce(x_local, replica_group, name):
     src must be private HBM, dst is shared_hbm.  We then copy back to
     private HBM so downstream code can operate on it uniformly.
     """
+    if AR_SBUF:
+        return _tp_all_reduce_sbuf(x_local, replica_group, name)
     shared = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.shared_hbm)
     ncc.all_reduce(srcs=[x_local], dsts=[shared], replica_group=replica_group, op=nl.add)
     out = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.hbm, name=name)
     nisa.dma_copy(dst=out, src=shared)
+    return out
+
+
+def _tp_all_reduce_sbuf(x_local, replica_group, name):
+    """Same sum with the collective on SBUF: load [B, H] once, reduce in SBUF, store once to private HBM."""
+    src = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.sbuf, name=f"{name}_sb_in")
+    nisa.dma_copy(dst=src, src=x_local)
+    dst = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.sbuf, name=f"{name}_sb_out")
+    ncc.all_reduce(srcs=[src], dsts=[dst], replica_group=replica_group, op=nl.add)
+    out = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.hbm, name=name)
+    nisa.dma_copy(dst=out, src=dst)
     return out
 
 
@@ -340,9 +356,12 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
             pos_ids=pos_ids, sbm=sbm,
         )
     set_dma_name_scope(None)
-    a_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"a_priv_L{i}")
-    nl.store(a_priv, value=nl.load(a_rank.reshape((B, H))))
-    a_total = _tp_all_reduce(a_priv, replica_group, f"a_L{i}")
+    if AR_SBUF:  # the SBUF all-reduce loads the private-HBM attention output directly
+        a_total = _tp_all_reduce(a_rank.reshape((B, H)), replica_group, f"a_L{i}")
+    else:
+        a_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"a_priv_L{i}")
+        nl.store(a_priv, value=nl.load(a_rank.reshape((B, H))))
+        a_total = _tp_all_reduce(a_priv, replica_group, f"a_L{i}")
 
     # MLP on h1 = h + a_total via the fused add (as in decoder_layer); mo is this rank's partial sum.
     mlp_sbm.set_name_prefix(f"mlp{i}_")  # nkilib mlp needs a manual SBM; prefix keeps names unique
@@ -352,9 +371,12 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
             fused_add_tensor=hp.reshape((B, 1, H)), store_fused_add_result=True,
             normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm,
         )
-    mo_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"mo_priv_L{i}")
-    nl.store(mo_priv, value=nl.load(mo.reshape((B, H))))
-    mo_total = _tp_all_reduce(mo_priv, replica_group, f"mo_L{i}")
+    if AR_SBUF:
+        mo_total = _tp_all_reduce(mo.reshape((B, H)), replica_group, f"mo_L{i}")
+    else:
+        mo_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"mo_priv_L{i}")
+        nl.store(mo_priv, value=nl.load(mo.reshape((B, H))))
+        mo_total = _tp_all_reduce(mo_priv, replica_group, f"mo_L{i}")
 
     # MLP residual: hn = h1 + mo_total.
     hn = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h_L{i}")
