@@ -52,6 +52,23 @@ def cmd_entitle(a):
             json.dump(e.to_dict(), f, indent=2)
 
 
+def cmd_attribute(a):
+    import importlib
+
+    from .entitle import attribute, entitle
+    from .profile.neuron import _num, by_source_file, group_rows, read_instructions
+    c = _campaign(a.campaign, a.hardware, a.tp)
+    e = entitle(c.programs()[(a.phase, a.bucket)], c.hw, {"kv_len": a.kv_len})
+    mod, _, attr = a.map.partition(":")
+    mapping = getattr(importlib.import_module(mod), attr)
+    rows = read_instructions(a.profile_dir)
+    total = sum(_num(r.get("hbm_read_bytes")) for r in rows)
+    span = (max(float(r["end_ts"]) for r in rows) - min(float(r["start_ts"]) for r in rows)) * 1e-9
+    out = attribute(e, group_rows(rows, by_source_file(mapping)), c.hw, a.measured_us * 1e-6 if a.measured_us else span,
+                    total)
+    print(json.dumps(out, indent=2))
+
+
 def cmd_lower(a):
     from .graph.lower_nki import lower
     c = _campaign(a.campaign)
@@ -104,6 +121,17 @@ def main(argv=None):
     e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
     e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")
     e.set_defaults(fn=cmd_entitle)
+    at = sub.add_parser("attribute", help="profile rows -> per-node span, bytes and %% of roof vs floors")
+    at.add_argument("campaign")
+    at.add_argument("--profile-dir", required=True, help="neuron-explorer parquet directory")
+    at.add_argument("--map", required=True, help="module:dict of source file -> node, e.g. engines.qwen3_8b.profile_map:LAYER0")
+    at.add_argument("--phase", choices=["decode"], default="decode")
+    at.add_argument("--bucket", type=int, default=1)
+    at.add_argument("--kv-len", type=int, default=2048)
+    at.add_argument("--measured-us", type=float, help="default: the profile's span")
+    at.add_argument("--hardware")
+    at.add_argument("--tp", type=int)
+    at.set_defaults(fn=cmd_attribute)
     lo = sub.add_parser("lower")
     lo.add_argument("campaign")
     lo.add_argument("--phase", choices=["decode", "prefill"], default="decode")

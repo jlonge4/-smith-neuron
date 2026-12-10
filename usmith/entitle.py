@@ -164,6 +164,38 @@ def gap(ent: Entitlement, measured_step: float, node_times: dict | None = None) 
     return out
 
 
+def attribute(ent: Entitlement, groups: dict, hw, measured_step: float,
+              total_hbm_read_bytes: float | None = None) -> dict:
+    """Compare a profile grouped by node (``profile.neuron.group_rows``) with each node's floor.
+
+    Per node: measured span, floor, HBM bytes read vs the node's Q, achieved GB/s and % of the BW
+    roof. Bytes read above Q is the "extra bytes" cause; a span over 2x the floor means time is lost
+    to something other than missing overlap (ENTITLEMENT.md checklist). Spans overlap when kernels
+    run concurrently, so they do not sum to the step: the check that must hold is that every byte
+    the step reads is attributed (``unattributed_hbm_read_MB`` near 0, given the profile's total)."""
+    by_node = {n.node: n for n in ent.nodes}
+    rows, attributed = [], 0.0
+    for g, d in groups.items():
+        n = by_node.get(g)
+        if n is None:
+            raise KeyError(f"profile group {g!r} is not a node of {ent.program}")
+        q = n.cost.q_bytes()
+        attributed += d["hbm_read_bytes"]
+        rows.append({
+            "node": g, "kernel": n.kernel, "span_us": d["span_s"] * 1e6, "floor_us": n.t_best * 1e6,
+            "hbm_read_MB": d["hbm_read_bytes"] / 1e6, "Q_MB": q / 1e6,
+            "extra_bytes": d["hbm_read_bytes"] > 1.02 * q,
+            "GBps": d["hbm_read_bytes"] / d["span_s"] / 1e9 if d["span_s"] else None,
+            "pct_of_roof": 100 * d["hbm_read_bytes"] / d["span_s"] / hw.hbm_bw.value if d["span_s"] else None,
+            "over_2x": d["span_s"] > 2 * n.t_best if n.t_best else None,
+        })
+    rows.sort(key=lambda r: -(r["span_us"] - r["floor_us"]))
+    out = {"measured_us": measured_step * 1e6, "nodes": rows, "attributed_hbm_read_MB": attributed / 1e6}
+    if total_hbm_read_bytes is not None:
+        out["unattributed_hbm_read_MB"] = (total_hbm_read_bytes - attributed) / 1e6
+    return out
+
+
 def dump(ent: Entitlement, path) -> None:
     with open(path, "w") as f:
         json.dump(ent.to_dict(), f, indent=2)

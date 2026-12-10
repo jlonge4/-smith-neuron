@@ -28,6 +28,11 @@ usmith entitle campaigns/<c> --bucket 1 --kv-len 2048 --hardware trn2-lnc1 --tp 
 
 `roofs.json` names the hardware it was measured on. It applies only to that hardware.
 
+Attribute a 1-layer profile from the factory too (`usmith attribute`, `engines/qwen3_8b/profile_map.py`).
+On the production 1-layer decode NEFF (1064.2 µs) it attributes 394.27 of 394.35 MB read. Every
+node's bytes equal its Q within 0.1%, so the decode gap is bandwidth achieved (394 MB / 1064 µs =
+371 GB/s against 648), not extra traffic.
+
 ## Composing nkilib kernels in one NEFF
 
 All 36 Qwen3-8B decoder layers run in one NEFF (TACTICS T004 to T006, `kernels/step.py`).

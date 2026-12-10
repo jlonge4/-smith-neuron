@@ -1,0 +1,47 @@
+# Subagent brief (LOOP.md step 4)
+
+The coordinator fills this in for every direction. A subagent knows only its brief. Paste the
+measured numbers from `usmith entitle` / `usmith attribute` output. Never paste numbers worked out
+by hand: wrong hand math sent agents in the wrong direction (2026-12-10).
+
+```
+DIRECTION: <one line>. Class: kernel | between | deployment | serving.
+GAP IT REMOVES: <node(s)>, from `usmith attribute` (attach the JSON rows): span, floor, bytes, % of roof.
+PREDICTION: step time after the change, <X> ms, from <the arithmetic on the rows above>.
+BASE: `git checkout -B <name> <sha>` first (worktrees are created from main).
+HOST / CORES / PORT: <host>, NEURON_RT_VISIBLE_CORES=<pair>, port <p>. Work in /dev/shm/<name>.
+OWNERSHIP: you may edit <files>. You may not edit <files other agents own>.
+READ: CLAUDE.md, methodology/LOOP.md, methodology/DEVICE.md (facts and rules), the TACTICS entries <ids>.
+```
+
+## What the subagent does, in order
+
+1. **Reproduce the baseline** on your cores: the NEFF or step you will change, median of at least 5
+   runs after warmup. Keep the raw timing output.
+2. **Simulate first.** Run the changed kernel in the NKI simulator (`nki.simulate`, or the multi-rank
+   simulator) for 1 and 2 layers at real shapes, with realistic random inputs (zeros make RMSNorm
+   divide by zero), compared against the NumPy reference with a stated tolerance. A test passes only if
+   that comparison passes. An exception is a failure.
+3. **Compile and measure** on device: the same measurement as step 1.
+4. **Attribute** a 1-layer profile before and after with `usmith attribute`. Explain the result
+   against the prediction. If you missed it, say why in terms of Q, overlap or bandwidth.
+5. **Gates:** `python -m pytest -q tests`, the kernel test against the reference, and `usmith gates <c>`.
+   On the laptop: `ruff check .`, `ty check`, `uvx vulture usmith engines scripts tests --min-confidence 80`.
+6. **Log:** `usmith tactic add` with outcome kept | dropped | inconclusive, the before and after
+   numbers, the prediction and the miss. A failed direction is logged too.
+7. **Commit** in your worktree. Do not push.
+
+## Report (under 300 words)
+
+Baseline and result (median, spread, raw output path), prediction vs actual, the attribution rows
+before and after, gate results, the TACTICS id, the commit, and the next step. Every number names
+the file it came from.
+
+## Hard rules (from DEVICE.md)
+
+* Never modify site-packages or a shared clone. Vendor any patched library module into your copy,
+  applied only where you need it.
+* Never disable a library assert to get past it. Find what it guards. If the guard itself is wrong,
+  fix the computation in a vendored copy and keep the assert.
+* Large files go on local disk or /dev/shm, never in a synced home directory.
+* `pkill -f` patterns need brackets so they do not match their own command.

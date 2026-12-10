@@ -14,7 +14,62 @@ before writing the query; do not guess them.
 """
 from __future__ import annotations
 
+import math
 from collections import defaultdict
+
+
+def _num(v) -> float:
+    """Profile numeric cell as float; None and NaN (missing in parquet) count as 0."""
+    if v is None:
+        return 0.0
+    f = float(v)
+    return 0.0 if math.isnan(f) else f
+
+
+def group_rows(rows, classify, start_key="start_ts", end_key="end_ts", bytes_key="hbm_read_bytes") -> dict:
+    """Group profile instruction rows (dicts) by ``classify(row) -> group | None``.
+
+    Returns group -> {"start", "end" (ns), "span_s", "hbm_read_bytes", "rows"}. Spans of different
+    groups can overlap: kernels in one NEFF run concurrently (weight prefetch starts early)."""
+    out: dict = {}
+    for r in rows:
+        g = classify(r)
+        if g is None:
+            continue
+        s, e = float(r[start_key]), float(r[end_key])
+        d = out.setdefault(g, {"start": s, "end": e, "hbm_read_bytes": 0.0, "rows": 0})
+        d["start"], d["end"] = min(d["start"], s), max(d["end"], e)
+        d["hbm_read_bytes"] += _num(r.get(bytes_key))
+        d["rows"] += 1
+    for d in out.values():
+        d["span_s"] = (d["end"] - d["start"]) * 1e-9
+    return out
+
+
+def by_source_file(mapping: dict, key: str = "nki_source_location"):
+    """Classifier for kernels built from library code (nkilib): the instruction's NKI source file
+    names the step-graph node. ``mapping``: source file name -> node, e.g. ``{"qkv_tkg.py": "l0.qkv"}``.
+    Rows whose file is not in the mapping are not attributed."""
+    def classify(r):
+        loc = r.get(key)
+        if not isinstance(loc, str):  # None or NaN when the row has no source location
+            return None
+        return mapping.get(str(loc).rsplit("/", 1)[-1].split(":", 1)[0])
+    return classify
+
+
+def read_instructions(profile_dir, columns=("start_ts", "end_ts", "nki_source_location", "hbm_read_bytes")):
+    """Rows of the neuron-explorer Instruction table (parquet) in ``profile_dir`` as dicts."""
+    import glob
+
+    import pyarrow.parquet as pq  # ty: ignore[import-not-found]  # on the Neuron host only
+    files = sorted(glob.glob(f"{profile_dir}/**/Instruction*.parquet", recursive=True))
+    if not files:
+        raise FileNotFoundError(f"no Instruction*.parquet under {profile_dir}")
+    rows = []
+    for f in files:
+        rows += pq.read_table(f, columns=list(columns)).to_pylist()
+    return rows
 
 
 def node_times(rows, name_key="name", start_key="start_ns", end_key="end_ns") -> dict:

@@ -1,6 +1,8 @@
 """Roofline arithmetic checked against the worked numbers in the Hardware
 Entitlement curriculum (groundedai.tech/blog/hardware-entitlement-roofline-curriculum)."""
 
+from pathlib import Path
+
 import pytest
 
 from usmith import roofline as rl
@@ -118,3 +120,38 @@ def test_override_collectives_and_hardware_guard(tmp_path):
     # roofs measured on trn2 never override another target
     other = TRN3_LNC1.with_overrides(p)
     assert other is TRN3_LNC1
+
+
+def test_attribute_profile_by_source_file():
+    from usmith.campaign import load
+    from usmith.entitle import attribute, entitle
+    from usmith.profile.neuron import by_source_file, group_rows
+    camp = load(Path(__file__).resolve().parents[1] / "campaigns" / "qwen3-8b-latency", hardware="trn2-lnc1", tp=1)
+    e = entitle(camp.programs()[("decode", 1)], camp.hw, {"kv_len": 2048})
+    q_gate_up = next(n for n in e.nodes if n.node == "l0.gate_up").cost.q_bytes()
+    nkl = "/site-packages/nkilib/core/mlp/mlp_tkg/"
+    rows = [  # two gate_up instructions spanning 0..900 us, one unmapped rmsnorm row, one NaN-bytes row
+        {"start_ts": 0.0, "end_ts": 400e3, "nki_source_location": nkl + "mlp_tkg_gate_up_projection.py:10",
+         "hbm_read_bytes": q_gate_up / 2},
+        {"start_ts": 500e3, "end_ts": 900e3, "nki_source_location": nkl + "mlp_tkg_gate_up_projection.py:20",
+         "hbm_read_bytes": q_gate_up / 2},
+        {"start_ts": 0.0, "end_ts": 5e3, "nki_source_location": nkl + "mlp_tkg_rmsnorm.py:5", "hbm_read_bytes": 0.0},
+        {"start_ts": 1.0, "end_ts": 2.0, "nki_source_location": float("nan"), "hbm_read_bytes": float("nan")},
+    ]
+    g = group_rows(rows, by_source_file({"mlp_tkg_gate_up_projection.py": "l0.gate_up"}))
+    assert set(g) == {"l0.gate_up"} and g["l0.gate_up"]["span_s"] == pytest.approx(900e-6)
+    out = attribute(e, g, camp.hw, 1064e-6, total_hbm_read_bytes=q_gate_up)
+    r = out["nodes"][0]
+    assert r["node"] == "l0.gate_up" and not r["extra_bytes"] and r["over_2x"]  # 900 us vs a ~311 us floor
+    assert r["GBps"] == pytest.approx(q_gate_up / 900e-6 / 1e9)
+    assert out["unattributed_hbm_read_MB"] == pytest.approx(0.0)
+    with pytest.raises(KeyError):
+        attribute(e, {"l0.nope": g["l0.gate_up"]}, camp.hw, 1e-3)
+
+
+def test_engine_profile_map_names_real_nodes():
+    from engines.qwen3_8b.profile_map import LAYER0
+    from usmith.campaign import load
+    camp = load(Path(__file__).resolve().parents[1] / "campaigns" / "qwen3-8b-latency", hardware="trn2-lnc1", tp=1)
+    nodes = {n.name for n in camp.programs()[("decode", 1)].nodes}
+    assert set(LAYER0.values()) <= nodes

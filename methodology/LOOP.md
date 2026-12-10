@@ -12,8 +12,11 @@ and this file, then continue from STATUS.
 ## 1. Measure where the time goes (profile selectively, at the level you look for a gain)
 * **Request path:** queueing, scheduling, prefill, decode steps, host vs exec per step
   (`/stats` on the server, `engine.stats()`). Use this to find runtime overhead outside the step NEFF.
-* **Step:** per-node device times from the profile. Instructions are named `<node>::...`, so group by
-  prefix (`usmith.profile.neuron.node_times`). Skills: `neuron-nki-profiling`,
+* **Step:** per-node device times from the profile. Kernels lowered by `usmith lower` name instructions
+  `<node>::...` (`usmith.profile.neuron.node_times`). Kernels composed from nkilib carry nkilib source
+  locations instead. Map source files to nodes in the engine (`engines/<e>/profile_map.py`) and run
+  `usmith attribute <c> --profile-dir <parquet> --map <module:dict>` on a 1-layer build: per node, span,
+  floor, bytes read vs Q, and % of roof. Skills: `neuron-nki-profiling`,
   `neuron-nki-profile-querying`, `neuron-explorer-profile-schema`; for the baselines,
   `neuron-framework-profiling-vllm-neuron` and `neuron-framework-profile-analysis-vllm-neuron`.
 * **Kernel:** the engine timeline inside one kernel (TE / VE / ACT / GpSimd / DMA rows).
@@ -33,7 +36,10 @@ and this file, then continue from STATUS.
 
 ## 4. Try directions in parallel
 * One subagent per direction, each in its own git worktree and on its own NeuronCores
-  (`NEURON_RT_VISIBLE_CORES`). Subagents never share cores with a benchmark run.
+  (`NEURON_RT_VISIBLE_CORES`). Subagents never share cores with a benchmark run. At most 3 at a time:
+  the coordinator must check every reported number against its evidence.
+* Brief each one with `methodology/BRIEF.md`. The brief carries the attribution rows and the
+  prediction. The subagent's steps and rules are in that file.
 * A subagent's job:
   1. Implement: edit `engines/<engine>/engine.py` (program edits) and/or `engines/<engine>/kernels/`
      (NKI). Kernel authoring uses `neuron-nki-writing`, compile errors use `neuron-nki-debugging`, and
@@ -46,6 +52,9 @@ and this file, then continue from STATUS.
   5. Report: the diff, the numbers, the prediction vs actual, and the explanation of any miss through Q.
 
 ## 5. Gate (a faster change can still be wrong)
+* Before relaying a subagent's number, check it against the evidence the report names: profile
+  rows, raw timing output, benchmark JSON. A table must sum to the measured total, or, with
+  overlapping spans, account for all bytes read. A "PASS" must come from a numeric comparison.
 * `usmith gates <campaign>` runs the unit tests, kernel tests vs reference, and the real-checkpoint smoke
   and logit check.
 * **Fresh-subagent review:** a new subagent that did not write the change reviews the diff, the numbers
