@@ -30,7 +30,8 @@ pub const ENGINE_INPUTS: [&str; 6] = ["tokens", "positions", "slots", "block_tab
 /// Inputs computed on the host from the engine inputs for a head-major paged KV cache
 /// `[pages, heads, page_size, d]` (the layout nkilib's attention_block_tkg reads):
 /// * `positions_f32`: positions as f32;
-/// * `block_tables_hm` `[B, heads, pages_per_seq]`: `page * heads + g` (per-head page index);
+/// * `block_tables_hm` `[B, heads, pages_per_seq]` (decode) or `[1, heads, pages_per_seq]` (prefill:
+///   one request per step): `page * heads + g` (per-head page index);
 /// * `kv_rows` `[B * heads]`: row of the new token's slot for head g in the cache viewed as
 ///   `[pages * heads * page_size, d]`.
 pub const DERIVED_INPUTS: [&str; 3] = ["positions_f32", "block_tables_hm", "kv_rows"];
@@ -169,17 +170,20 @@ pub fn step_input_bytes(
     let get = |n: &str| named.iter().find(|(k, _)| *k == n).map(|(_, d)| *d);
     let pos = get("positions").context("paged_kv needs positions")?;
     let slots = get("slots").context("paged_kv needs slots")?;
-    let table = get("block_tables")
-        .or_else(|| get("block_table"))
-        .context("paged_kv needs block tables")?;
-    if table.len() % bucket != 0 || slots.len() != bucket || pos.len() != bucket {
+    // Decode: one block table per row (`block_tables`, bucket x pages_per_seq). Prefill: one
+    // request per step, so one table (`block_table`) shared by every row of the chunk.
+    let (table, seqs) = match get("block_tables") {
+        Some(t) => (t, bucket),
+        None => (get("block_table").context("paged_kv needs block tables")?, 1),
+    };
+    if table.len() % seqs != 0 || slots.len() != bucket || pos.len() != bucket {
         bail!("paged_kv: inputs do not have {bucket} rows");
     }
-    let mpp = table.len() / bucket;
+    let mpp = table.len() / seqs;
     let (h, ps) = (kv.heads as i32, kv.page_size as i32);
     out.push(("positions_f32", pos.iter().flat_map(|&p| (p as f32).to_le_bytes()).collect()));
-    let mut hm = Vec::with_capacity(bucket * kv.heads * mpp);
-    for b in 0..bucket {
+    let mut hm = Vec::with_capacity(seqs * kv.heads * mpp);
+    for b in 0..seqs {
         for g in 0..h {
             hm.extend(table[b * mpp..(b + 1) * mpp].iter().map(|&p| p * h + g));
         }
@@ -270,5 +274,21 @@ mod tests {
         assert_eq!(ints(get("kv_rows")), vec![321, 353]);
         assert_eq!(ints(get("tokens")), vec![7]);
         assert_eq!(step_input_bytes(&named, 1, None).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn prefill_chunk_shares_one_block_table() {
+        let kv = PagedKv { heads: 2, page_size: 4 };
+        let (pos, slots, table) = (vec![0, 1, 2, 3, 4, 5], vec![8, 9, 10, 11, 12, 13], vec![2, 3, 0]);
+        let named: Vec<(&'static str, &[i32])> =
+            vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
+        let out = step_input_bytes(&named, 6, Some(&kv)).unwrap();
+        let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
+        let ints = |b: Vec<u8>| b.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(ints(get("block_tables_hm")), vec![4, 6, 0, 5, 7, 1]);
+        // slot 8 = page 2, offset 0 -> head 0 row (2*2+0)*4+0 = 16, head 1 row 20
+        assert_eq!(ints(get("kv_rows"))[..4], [16, 20, 17, 21]);
+        let decode: Vec<(&'static str, &[i32])> = vec![("positions", &pos), ("slots", &slots), ("block_tables", &table)];
+        assert!(step_input_bytes(&decode, 6, Some(&kv)).is_err());
     }
 }
