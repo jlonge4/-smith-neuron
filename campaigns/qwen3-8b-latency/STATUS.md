@@ -83,7 +83,11 @@ flags are no-ops, SbufManager above 200 KiB does not compile, no column tiling, 
    (`usmith attribute`): profile each nkilib kernel at these shapes and remove its losses largest first,
    in vendored copies (methodology/KERNELS.md "Specializing a library kernel to the model's shapes").
 
-3. **Deployment directions after the base:** LNC1 vs LNC2 (human, 2026-12-10: try both, keep the faster).
+3. **2026-12-10, human: TP4 at LNC2 is now the main path for the base** (vllm-neuron's Qwen3 recipe; native
+   shared HBM for the all-reduce; each logical core owns its HBM pair). TP4 at LNC1 gave wrong tokens on
+   device (36-layer and split alike) with correct simulation. The LNC2 HBM roof is not measured yet
+   (`trn2-lnc2` uses the 716 GB/s spec): measure it with scripts/probe/hbm_roof.py at LNC2.
+4. **Deployment directions after the base:** LNC1 vs LNC2 (human, 2026-12-10: try both, keep the faster).
    Known so far: at LNC2 nkilib's gather fails at B=1 (DEVICE.md); transposed_in for attention_block_tkg
    needs LNC2 (T007, T010), so LNC2 may unlock it. Compare at equal hardware (same physical cores) and
    record both in TACTICS.
