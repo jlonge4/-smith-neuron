@@ -20,7 +20,8 @@ deployments on the same NeuronCores**.
 
 ## Hardware and budget
 
-* **Hardware:** Trn2 (trn2.3xlarge), at LNC1 (`hardware: trn2-lnc1`). Changed from Trn3 by the human
+* **Hardware:** Trn2 (trn2.3xlarge). LNC1 or LNC2 is a deployment choice: measure both and keep the
+  faster (`hardware: trn2-lnc1` is the current setting). Changed from Trn3 by the human
   on 2026-12-10 (STATUS, "Changes approved by the human"). Confirm that sglang-neuron's Trn2 support
   covers Qwen3-8B before using it as a baseline.
 * **Budget:** 4 NeuronCores for the engine and for each baseline (both baselines' Qwen3-8B recipes use
