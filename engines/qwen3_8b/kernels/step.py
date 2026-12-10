@@ -9,7 +9,7 @@ import nki.language as nl
 from nkilib.core.max.cascaded_max import cascaded_max
 from nkilib.core.mlp import mlp as M
 from nkilib.core.qkv import qkv as Q
-from nkilib.core.utils.allocator import SbufManager, create_auto_alloc_manager
+from nkilib.core.utils.allocator import SbufManager
 from nkilib.experimental.misc.gather import gather
 from nkilib.experimental.transformer import attention_block_tkg as A
 from nkilib.models.gpt_oss.c128_giga_kernel.core.utils import dma_names as _dm
@@ -254,7 +254,7 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
     a_total = _tp_all_reduce(a_priv, replica_group, f"a_L{i}")
 
     # MLP on h1 = h + a_total via the fused add (as in decoder_layer); mo is this rank's partial sum.
-    mlp_sbm = create_auto_alloc_manager()  # auto SBUF allocation, per-layer names
+    mlp_sbm = SbufManager(0, SBUF_KIB * 1024)  # nkilib mlp needs a manual SBM; prefix keeps names unique
     mlp_sbm.set_name_prefix(f"mlp{i}_")
     with _private_shared_hbm():
         mo, h1 = M.mlp(
