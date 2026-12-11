@@ -660,46 +660,59 @@ def build(model_path, out, reuse_neffs=False, mode="mega"):
 PREFILL_BUCKETS_TP4 = tuple(b for b in (256, 1024, 2048, 3584) if b < CTX_TP4) + (CTX_TP4,)
 
 
-def prefill_program_tp4(bucket):
+def prefill_prior(bucket, chunked):
+    """Prior positions a chunked prefill NEFF gathers: the rest of the context (0 = prefix-0 chunks)."""
+    return CTX_TP4 - bucket if chunked else 0
+
+
+def prefill_program_tp4(bucket, chunked=False):
     """Manifest program for one TP4 prefill bucket: a single NEFF (embed, 36 layers, last-row head) that
-    writes the same resident KV caches as decode and returns the next token."""
+    writes the same resident KV caches as decode and returns the next token. `chunked`: the NEFF attends to
+    the sequence's cached prefix (paged_kv.prior positions) and expects back-padded chunks."""
+    kv = {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}
+    if chunked:
+        kv["prior"] = prefill_prior(bucket, True)
     return {"calls": [{"neff": f"prefill_{bucket}", "ranks": TP4,
                        "bind": {**{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")},
                                 "output_0": "next_tokens"}}],
-            "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}}
+            "paged_kv": kv}
 
 
-def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4) -> dict:
+def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4, chunked=False) -> dict:
     """Point the manifest's prefill buckets at the prefill NEFFs (neff/prefill_<C>/kernel.neff). Decode
-    programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF."""
+    programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF.
+    `chunked`: every bucket is a chunked NEFF; the engine back-pads and splits long prompts into chunks."""
     m = dict(manifest)
     m["neffs"] = {**m["neffs"], **{f"prefill_{b}": f"neff/prefill_{b}/kernel.neff" for b in buckets}}
     # prefill:1 (one token through the decode NEFF) only exists with a B=1 decode program: a B-row decode
     # NEFF cannot take B tokens of one prompt (each row writes its K/V during the step the next row reads).
     one = "decode:1" in m["programs"]
     progs = {k: v for k, v in m["programs"].items() if not k.startswith("prefill:") or (k == "prefill:1" and one)}
-    progs.update({f"prefill:{b}": prefill_program_tp4(b) for b in buckets})
+    progs.update({f"prefill:{b}": prefill_program_tp4(b, chunked) for b in buckets})
     m["programs"] = progs
     m["prefill_buckets"] = sorted({*([1] if one else []), *buckets})
+    m["prefill_back_pad"] = chunked
     return m
 
 
-def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS, tp=TP4):
+def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS, tp=TP4, chunked=False):
     """Compile the prefill NEFF for one bucket into out_dir (NKI_ARTIFACTS_DIR must be out_dir). `tp` and
-    `n_layers` other than 4 and 36 are for device checks (TP8, one layer against NumPy)."""
+    `n_layers` other than 4 and 36 are for device checks (TP8, one layer against NumPy). `chunked`: attend to
+    the cached prefix (see prefill_prior)."""
+    prior = prefill_prior(bucket, chunked)
     import importlib.util
 
     import nki
 
     from .kernels import prefill_tp4 as P
     src = Path(out_dir) / "prefill_kernel.py"
-    src.write_text(P.prefill_source(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4))
+    src.write_text(P.prefill_source(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior))
     spec = importlib.util.spec_from_file_location(f"qwen3_prefill_{bucket}_kernel", src)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {src}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    args = P.example_args(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4)
+    args = P.example_args(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior)
     try:
         getattr(nki, "multi_rank_execute")(mod.prefill, world_size=tp,  # noqa: B009
                                            per_rank_inputs=[(args, {}) for _ in range(tp)])
@@ -734,14 +747,17 @@ def main(argv=None):
     pc.add_argument("out")
     pc.add_argument("--tp", type=int, default=TP4)
     pc.add_argument("--layers", type=int, default=LAYERS)
+    pc.add_argument("--chunked", action="store_true", help="attend to the cached prefix (back-padded chunks)")
     pm = sub.add_parser("add-prefill-tp4", help="add prefill programs to an existing TP4 manifest")
     pm.add_argument("manifest")
+    pm.add_argument("--buckets", type=int, nargs="+", default=list(PREFILL_BUCKETS_TP4))
+    pm.add_argument("--chunked", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "compile-prefill-tp4":
-        compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp)
+        compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp, a.chunked)
     elif a.cmd == "add-prefill-tp4":
         mp = Path(a.manifest)
-        mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text())), indent=1))
+        mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text()), tuple(a.buckets), a.chunked), indent=1))
     elif a.cmd == "compile":
         compile_part(a.part, a.out, tp=a.tp)
     elif a.cmd == "build-tp4":

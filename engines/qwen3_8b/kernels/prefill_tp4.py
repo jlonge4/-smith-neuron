@@ -6,6 +6,12 @@ output_projection_cte -> all-reduce -> mlp_cte (fused residual add) -> all-reduc
 nkilib intermediates stay in private HBM (`_private_shared_hbm`): at LNC1 a shared_hbm tensor is one buffer
 for both cores of an HBM pair. Verified on device against NumPy for one layer at C=256 and C=1024
 (rel err <= 0.0095, K/V cache <= 0.009, 3 identical runs, all ranks).
+
+Chunked mode (`configure(..., prior=P)`, P > 0): the chunk starts at any position. Each layer gathers the
+sequence's earlier K/V (up to P positions) from the paged cache into dense [HKV, P, D] buffers and passes them
+to attention_cte as k_prior/v_prior with prior_used_len = chunk start. attention_cte's sequence-packing bounds
+are not compatible with a prior, so chunks are back-padded (real rows first; pad rows write K/V to the scratch
+page and are never attended by real rows under the causal mask) and the head reads row `last_row`.
 """
 
 import os
@@ -59,14 +65,16 @@ TP = 4
 H, D, EPS, PAGE = 4096, 128, 1e-6, 16
 C = NL = HQ = HKV = F = TH = V = 0
 NP, MAX_POS = 257, 2048  # KV-cache pages per rank and rope-table rows: must match the decode manifest
+PRIOR = 0  # prior (cached-prefix) positions gathered per chunk; 0 = prefix-0 chunks with front padding
 
 
 def configure(c: int, n_layers: int = 36, tp: int = TP, vocab: int = 151936, num_pages: int = 257,
-              max_pos: int = 2048):
-    """Set the chunk length, layer count, TP degree, vocab and cache/rope sizes the kernel is traced for
-    (one per process)."""
-    global C, NL, TP, HQ, HKV, F, TH, V, NP, MAX_POS
-    C, NL, TP, V, NP, MAX_POS = c, n_layers, tp, vocab, num_pages, max_pos
+              max_pos: int = 2048, prior: int = 0):
+    """Set the chunk length, layer count, TP degree, vocab, cache/rope sizes and prior length the kernel is
+    traced for (one per process)."""
+    global C, NL, TP, HQ, HKV, F, TH, V, NP, MAX_POS, PRIOR
+    assert prior % 128 == 0, "prior must be a multiple of 128"
+    C, NL, TP, V, NP, MAX_POS, PRIOR = c, n_layers, tp, vocab, num_pages, max_pos, prior
     HQ, HKV, F = 32 // tp, 8 // tp, 12288 // tp
     TH = HQ + 2 * HKV
 
@@ -128,6 +136,28 @@ def split_qkv(i, qkv_out, kv_rows, k_cache, v_cache):
     return qh, kh, vh
 
 
+def gather_prior(i, prior_rows, k_cache, v_cache):
+    """Dense [HKV, PRIOR, D] K and V of the sequence's earlier positions. prior_rows [HKV * PRIOR, 1] holds,
+    head-major, the cache row (in the [NP * HKV * PAGE, D] view) of every prior position; positions at or past
+    the chunk start point at the scratch page and are masked by prior_used_len."""
+    kp = nl.ndarray((HKV, PRIOR, D), dtype=k_cache.dtype, buffer=nl.hbm, name=f"k_prior{i}")
+    vp = nl.ndarray((HKV, PRIOR, D), dtype=v_cache.dtype, buffer=nl.hbm, name=f"v_prior{i}")
+    kf = k_cache.reshape((NP * HKV * PAGE, D))
+    vf = v_cache.reshape((NP * HKV * PAGE, D))
+    for g in range(HKV):
+        for t in range(PRIOR // 128):
+            rows = nl.ndarray((128, 1), dtype=prior_rows.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=rows, src=prior_rows.ap(pattern=[[1, 128], [1, 1]], offset=g * PRIOR + t * 128))
+            for flat, dst in ((kf, kp), (vf, vp)):
+                tile = nl.ndarray((128, D), dtype=flat.dtype, buffer=nl.sbuf)
+                nisa.dma_copy(
+                    dst=tile,
+                    src=flat.ap(pattern=[[D, 128], [1, D]], offset=0, vector_offset=rows, indirect_dim=0),
+                )
+                nisa.dma_copy(dst=dst[g, t * 128 : (t + 1) * 128, 0:D], src=tile)
+    return kp, vp
+
+
 def layer(i, *a):
     _LAYER[0] = f"L{i}_"
     try:
@@ -155,6 +185,7 @@ def _layer(
     kc,
     vc,
     group,
+    prior=None,
 ):
     qkv_out = nl.ndarray(
         (1, C, TH * D), dtype=hp.dtype, buffer=nl.hbm, name=f"qkv_out{i}"
@@ -182,21 +213,41 @@ def _layer(
             sbm=SbufManager(0, 200 * 1024),
             use_auto_allocation=False,
         )
+        if prior is not None:
+            # gather before this chunk's K/V lands in the cache (valid prior rows never alias it anyway)
+            kp, vp = gather_prior(i, prior[0], kc, vc)
         q, k, v = split_qkv(i, qkv_out, kv_rows, kc, vc)
-        attn = attention_cte(
-            q=q,
-            k=k,
-            v=v,
-            scale=1.0,
-            causal_mask=True,
-            tp_q=True,
-            tp_k=True,
-            tp_out=True,
-            cache_softmax=False,
-            softmax_dtype="float32",
-            bound_min=bounds[0],
-            bound_max=bounds[1],
-        )
+        if prior is not None:
+            attn = attention_cte(
+                q=q,
+                k=k,
+                v=v,
+                scale=1.0,
+                causal_mask=True,
+                k_prior=kp,
+                v_prior=vp,
+                prior_used_len=prior[1],
+                tp_q=True,
+                tp_k=True,
+                tp_out=True,
+                cache_softmax=False,
+                softmax_dtype="float32",
+            )
+        else:
+            attn = attention_cte(
+                q=q,
+                k=k,
+                v=v,
+                scale=1.0,
+                causal_mask=True,
+                tp_q=True,
+                tp_k=True,
+                tp_out=True,
+                cache_softmax=False,
+                softmax_dtype="float32",
+                bound_min=bounds[0],
+                bound_max=bounds[1],
+            )
         o = output_projection_cte(attention=attn.reshape((1, HQ, D, C)), weight=wo[i])
         o = o[0] if isinstance(o, (list, tuple)) else o
     a_total = all_reduce(priv(o, f"o_priv{i}"), group, f"a_total{i}")
@@ -272,10 +323,21 @@ def embed_and_rope(tokens, positions, embed, cos_table, sin_table):
     return xp, out[0], out[1]
 
 
-def last_row_head(h, norm, lm_head):
-    """Greedy next token from the chunk's last row (the engine front-pads, so the last row is the last token)."""
+def last_row_head(h, norm, lm_head, last_row=None):
+    """Greedy next token from the chunk's last real row: row C - 1 when the engine front-pads, row
+    `last_row` [1, 1] (uint32) when it back-pads (chunked mode)."""
     xl = nl.ndarray((1, H), dtype=h.dtype, buffer=nl.hbm, name="head_x")
-    nisa.dma_copy(dst=xl, src=h.reshape((C, H))[C - 1 : C, 0:H])
+    if last_row is None:
+        nisa.dma_copy(dst=xl, src=h.reshape((C, H))[C - 1 : C, 0:H])
+    else:
+        lr = nl.ndarray((1, 1), dtype=last_row.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=lr, src=last_row)
+        row = nl.ndarray((1, H), dtype=h.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(
+            dst=row,
+            src=h.reshape((C, H)).ap(pattern=[[H, 1], [1, H]], offset=0, vector_offset=lr, indirect_dim=0),
+        )
+        nisa.dma_copy(dst=xl, src=row)
     with _private_shared_hbm():
         logits = nk_qkv(
             xl.reshape((1, 1, H)),
@@ -311,11 +373,15 @@ def forward(
     w_down,
     k_caches,
     v_caches,
+    prior_rows=None,
+    prior_len=None,
+    last_row=None,
 ):
     """One prefill chunk through all layers; returns the next token. Caches are updated in place."""
     group = ncc.ReplicaGroup([list(range(TP))])  # ty: ignore[too-many-positional-arguments]
     h, cp, sp = embed_and_rope(tokens, positions, embed, cos_table, sin_table)
-    bounds = attention_bounds(positions_f32)
+    prior = (prior_rows, prior_len) if PRIOR else None
+    bounds = None if PRIOR else attention_bounds(positions_f32)
     with _prefill_trace_patches():
         for i in range(NL):
             h = layer(
@@ -337,8 +403,9 @@ def forward(
                 k_caches[i],
                 v_caches[i],
                 group,
+                prior,
             )
-    return last_row_head(h, norm, lm_head)
+    return last_row_head(h, norm, lm_head, last_row if PRIOR else None)
 
 
 ARGS = (
@@ -361,27 +428,30 @@ ARGS = (
     "w_up",
     "w_down",
 )
+PRIOR_ARGS = ("prior_rows", "prior_len", "last_row")  # chunked mode only
 
 
 def prefill_source(c: int, n_layers: int, tp: int = TP, vocab: int = 151936, num_pages: int = 257,
-                   max_pos: int = 2048) -> str:
+                   max_pos: int = 2048, prior: int = 0) -> str:
     """Source of the prefill kernel for one bucket: each layer's KV cache is its own argument (k_cache_<i>,
     v_cache_<i>) so the engine binds the same resident caches as decode. Generated because NKI kernels take
     no variadic or list arguments."""
     caches = [f"{k}_{i}" for k in ("k_cache", "v_cache") for i in range(n_layers)]
     ks, vs = caches[:n_layers], caches[n_layers:]
+    args = (*ARGS, *(PRIOR_ARGS if prior else ()))
+    kw = "".join(f", {a}={a}" for a in (PRIOR_ARGS if prior else ()))
     return "\n".join(
         [
             "# AUTO-GENERATED by engines.qwen3_8b.kernels.prefill_tp4.prefill_source; do not edit.",
             "import nki",
             "from engines.qwen3_8b.kernels import prefill_tp4 as P",
             "",
-            f"P.configure({c}, {n_layers}, {tp}, {vocab}, {num_pages}, {max_pos})",
+            f"P.configure({c}, {n_layers}, {tp}, {vocab}, {num_pages}, {max_pos}, {prior})",
             "",
             "",
             "@nki.jit",
-            f"def prefill({', '.join((*ARGS, *caches))}):",
-            f"    out = P.forward({', '.join(ARGS)}, [{', '.join(ks)}], [{', '.join(vs)}])",
+            f"def prefill({', '.join((*args, *caches))}):",
+            f"    out = P.forward({', '.join(ARGS)}, [{', '.join(ks)}], [{', '.join(vs)}]{kw})",
             f"    return (out, {', '.join(caches)})",
             "",
         ]
@@ -389,9 +459,9 @@ def prefill_source(c: int, n_layers: int, tp: int = TP, vocab: int = 151936, num
 
 
 def example_args(c: int, n_layers: int, tp: int = TP, vocab: int = 151936, num_pages: int = 257,
-                 max_pos: int = 2048):
+                 max_pos: int = 2048, prior: int = 0):
     """Zero arrays in the prefill kernel's argument order (per-rank shapes), for compiling."""
-    configure(c, n_layers, tp, vocab, num_pages, max_pos)
+    configure(c, n_layers, tp, vocab, num_pages, max_pos, prior)
     bf, z = ml_dtypes.bfloat16, np.zeros
     cache = z((NP, HKV, PAGE, D), bf)
     return (
@@ -413,5 +483,6 @@ def example_args(c: int, n_layers: int, tp: int = TP, vocab: int = 151936, num_p
         z((NL, H, F), bf),
         z((NL, H, F), bf),
         z((NL, F, H), bf),
+        *((z((HKV * PRIOR, 1), np.uint32), z((1,), np.float32), z((1, 1), np.uint32)) if PRIOR else ()),
         *[cache.copy() for _ in range(2 * NL)],
     )

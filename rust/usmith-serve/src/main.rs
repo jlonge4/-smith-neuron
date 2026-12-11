@@ -123,7 +123,8 @@ async fn main() -> Result<()> {
         info.prefill_buckets.clone(),
         a.max_running,
         info.eos_id.clone(),
-    );
+    )
+    .with_back_pad(info.prefill_back_pad);
     let log = engine.log.clone();
     let (tx, rx) = mpsc::channel::<Cmd>();
     let worker = std::thread::Builder::new()

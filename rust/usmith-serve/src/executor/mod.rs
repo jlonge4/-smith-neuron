@@ -43,7 +43,13 @@ impl StepInputs<'_> {
             ("slots", self.slots),
         ];
         match phase {
-            Phase::Prefill => v.push(("block_table", self.block_tables)),
+            Phase::Prefill => {
+                v.push(("block_table", self.block_tables));
+                // chunked prefill: [chunk start + real rows] (see staged::DERIVED_INPUTS)
+                if let Some(l) = self.seq_lens {
+                    v.push(("seq_lens", l));
+                }
+            }
             Phase::Decode => {
                 v.push(("block_tables", self.block_tables));
                 v.push(("seq_lens", self.seq_lens.expect("decode step without seq_lens")));

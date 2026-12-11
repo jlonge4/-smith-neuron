@@ -160,6 +160,9 @@ pub struct Engine {
     prefill_buckets: Vec<usize>,
     max_running: usize,
     eos_id: Vec<i32>,
+    /// Prefill chunks are back-padded (real rows first) and carry `seq_lens = [start + n]`: the
+    /// chunked prefill programs attend to the cached prefix (see `staged::DERIVED_INPUTS`).
+    back_pad: bool,
     pages: PageAllocator,
     waiting: VecDeque<Request>,
     running: Vec<Request>,
@@ -202,6 +205,7 @@ impl Engine {
             prefill_buckets,
             max_running,
             eos_id,
+            back_pad: false,
             waiting: VecDeque::new(),
             running: Vec::new(),
             next_rid: 0,
@@ -213,6 +217,12 @@ impl Engine {
             b_tables: Vec::new(),
             b_lens: Vec::new(),
         }
+    }
+
+    /// Back-pad prefill chunks (chunked prefill programs); see the `back_pad` field.
+    pub fn with_back_pad(mut self, on: bool) -> Self {
+        self.back_pad = on;
+        self
     }
 
     // ------------------------------------------------------------ API
@@ -317,18 +327,29 @@ impl Engine {
             return Ok(None); // wait for pages to free up
         }
         let start = r.prefilled;
-        let pad = bucket - n;
+        // Front padding (prefix-0 programs read the last row): real rows at [pad, bucket), pad rows carry
+        // the chunk's first position. Back padding (chunked programs): real rows at [0, n), pad rows
+        // continue the positions (clamped to the context) and are never attended by real rows.
+        let pad = if self.back_pad { 0 } else { bucket - n };
+        let last_pos = (self.lay.max_model_len() - 1) as i32;
         self.b_tokens.clear();
         self.b_tokens.resize(bucket, 0);
-        self.b_tokens[pad..].copy_from_slice(&r.prompt[start..start + n]);
+        self.b_tokens[pad..pad + n].copy_from_slice(&r.prompt[start..start + n]);
         self.b_positions.clear();
         self.b_positions.resize(bucket, start as i32);
+        if self.back_pad {
+            for (k, p) in self.b_positions.iter_mut().enumerate() {
+                *p = ((start + k) as i32).min(last_pos);
+            }
+        }
         self.b_slots.clear();
         self.b_slots.resize(bucket, 0); // padded rows -> scratch slot 0
         for k in 0..n {
             self.b_positions[pad + k] = (start + k) as i32;
             self.b_slots[pad + k] = Self::slot(ps, &r.pages, start + k);
         }
+        self.b_lens.clear();
+        self.b_lens.push((start + n) as i32);
         self.b_tables.resize(mpp, 0);
         Self::write_block_table(&mut self.b_tables[..mpp], r);
         let t1 = Instant::now();
@@ -340,7 +361,7 @@ impl Engine {
                 positions: &self.b_positions,
                 slots: &self.b_slots,
                 block_tables: &self.b_tables[..mpp],
-                seq_lens: None,
+                seq_lens: self.back_pad.then_some(&self.b_lens[..]),
             },
         )?;
         let t2 = Instant::now();
@@ -527,7 +548,11 @@ mod tests {
                 .unwrap()
                 .push((phase, bucket, i.tokens.to_vec(), i.positions.to_vec(), i.slots.to_vec()));
             let rows: Vec<usize> = match phase {
-                Phase::Prefill => vec![bucket - 1],
+                // back-padded chunks: last real row = seq_len - start - 1
+                Phase::Prefill => match i.seq_lens {
+                    Some(l) => vec![(l[0] - i.positions[0] - 1) as usize],
+                    None => vec![bucket - 1],
+                },
                 Phase::Decode => (0..bucket).collect(),
             };
             Ok(rows
@@ -577,6 +602,27 @@ mod tests {
         assert_eq!(l[2].3, vec![11]); // decode position = prompt length
         assert_eq!(e.completed[0].1.len(), 2);
         assert_eq!(e.free_pages(), 15); // everything released (page 0 is scratch)
+    }
+
+    #[test]
+    fn prefill_back_pads_chunks_with_seq_lens() {
+        let (e, log) = engine(vec![1], vec![4, 8]);
+        let mut e = e.with_back_pad(true);
+        e.submit((1..=11).collect(), 2, true, None).unwrap();
+        e.run_until_idle(100).unwrap();
+        let l = log.lock().unwrap();
+        // 11 tokens: chunk [0, 8) in bucket 8, then [8, 11) back-padded into bucket 4.
+        assert_eq!((l[0].0, l[0].1), (Phase::Prefill, 8));
+        assert_eq!((l[1].0, l[1].1), (Phase::Prefill, 4));
+        assert_eq!(l[1].2, vec![9, 10, 11, 0]);
+        assert_eq!(l[1].3, vec![8, 9, 10, 11]); // pad row continues the positions
+        assert_eq!(l[1].4[3], 0); // pad row -> scratch slot 0
+        // next token comes from the last real row (token 11 at position 10), as front padding gives
+        let (mut f, _) = engine(vec![1], vec![4, 8]);
+        f.submit((1..=11).collect(), 2, true, None).unwrap();
+        f.run_until_idle(100).unwrap();
+        assert_eq!(e.completed[0].1, f.completed[0].1);
+        assert_eq!(e.free_pages(), 15);
     }
 
     #[test]

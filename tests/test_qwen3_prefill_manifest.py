@@ -22,6 +22,24 @@ def test_add_prefill_binds_resident_caches_and_next_token():
     assert p["paged_kv"] == {"heads": dev.HKV_PER_RANK, "page_size": dev.PAGE_TP4}
 
 
+def test_chunked_prefill_manifest():
+    m = dev.add_prefill_tp4(_decode_manifest(), buckets=(256,), chunked=True)
+    assert m["prefill_back_pad"] is True
+    assert m["programs"]["prefill:256"]["paged_kv"]["prior"] == dev.CTX_TP4 - 256
+    assert dev.add_prefill_tp4(_decode_manifest(), buckets=(256,))["prefill_back_pad"] is False
+
+
+def test_chunked_prefill_source():
+    import pytest
+    pytest.importorskip("nkilib")
+    from engines.qwen3_8b.kernels import prefill_tp4 as P
+    src = P.prefill_source(256, 2, 8, 151936, 513, 4096, 3840)
+    assert "P.configure(256, 2, 8, 151936, 513, 4096, 3840)" in src
+    assert "def prefill(tokens," in src and "w_down, prior_rows, prior_len, last_row, k_cache_0," in src
+    assert "prior_rows=prior_rows, prior_len=prior_len, last_row=last_row)" in src
+    assert "prior_rows" not in P.prefill_source(256, 2, 8, 151936, 513, 4096)
+
+
 def test_add_prefill_replaces_old_prefill_programs():
     m = _decode_manifest()
     m["programs"]["prefill:64"] = {"same_as": "decode:1"}

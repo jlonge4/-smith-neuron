@@ -27,6 +27,9 @@ pub struct ModelInfo {
     /// also emit <|endoftext|>; generation stops on any of them).
     #[serde(default, deserialize_with = "eos_ids")]
     pub eos_id: Vec<i32>,
+    /// Prefill programs take back-padded chunks that attend to the cached prefix (chunked prefill).
+    #[serde(default)]
+    pub prefill_back_pad: bool,
 }
 
 pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {

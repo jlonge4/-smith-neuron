@@ -355,6 +355,8 @@ struct Manifest {
     eos_id: Vec<i32>,
     tokenizer: Option<String>,
     #[serde(default)]
+    prefill_back_pad: bool,
+    #[serde(default)]
     neffs: HashMap<String, String>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
@@ -532,6 +534,7 @@ impl NrtExecutor {
             prefill_buckets: m.prefill_buckets,
             vocab: m.vocab,
             eos_id: m.eos_id,
+            prefill_back_pad: m.prefill_back_pad,
         };
         Ok((
             NrtExecutor {

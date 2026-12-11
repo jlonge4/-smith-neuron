@@ -41,7 +41,21 @@ pub const ENGINE_INPUTS: [&str; 6] = [
 ///   one request per step): `page * heads + g` (per-head page index);
 /// * `kv_rows` `[B * heads]`: row of the new token's slot for head g in the cache viewed as
 ///   `[pages * heads * page_size, d]`.
-pub const DERIVED_INPUTS: [&str; 3] = ["positions_f32", "block_tables_hm", "kv_rows"];
+///
+/// With `paged_kv.prior = P > 0` (chunked prefill: the chunk attends to the sequence's cached prefix; the
+/// engine back-pads and passes `seq_lens = [start + real rows]`), also:
+/// * `prior_rows` `[heads * P]` (head-major): cache row of every prior position `p < start` for head g, the
+///   scratch page's row for `p >= start` (masked on device by `prior_len`);
+/// * `prior_len` `[1]` f32: the chunk start (positions already in the cache);
+/// * `last_row` `[1]`: index of the chunk's last real row (its logits give the next token).
+pub const DERIVED_INPUTS: [&str; 6] = [
+    "positions_f32",
+    "block_tables_hm",
+    "kv_rows",
+    "prior_rows",
+    "prior_len",
+    "last_row",
+];
 
 pub const NEXT_TOKENS: &str = "next_tokens";
 
@@ -49,6 +63,9 @@ pub const NEXT_TOKENS: &str = "next_tokens";
 pub struct PagedKv {
     pub heads: usize,
     pub page_size: usize,
+    /// Prior (cached-prefix) positions a chunked prefill program gathers; 0 = none.
+    #[serde(default)]
+    pub prior: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -216,6 +233,35 @@ pub fn step_input_bytes(
         .flat_map(|&s| (0..h).map(move |g| ((s / ps) * h + g) * ps + s % ps))
         .collect();
     out.push(("kv_rows", i32_bytes(&rows)));
+    if kv.prior > 0 {
+        if seqs != 1 {
+            bail!("paged_kv.prior is for prefill programs (one block table)");
+        }
+        let start = pos[0];
+        let end = get("seq_lens")
+            .and_then(|l| l.first().copied())
+            .context("paged_kv.prior needs seq_lens")?;
+        if end <= start || (end - start) as usize > bucket || start as usize > kv.prior {
+            bail!(
+                "paged_kv.prior: chunk [{start}, {end}) does not fit {bucket} rows after {} prior",
+                kv.prior
+            );
+        }
+        let mut pr = Vec::with_capacity(kv.heads * kv.prior);
+        for g in 0..h {
+            for p in 0..kv.prior as i32 {
+                pr.push(if p < start {
+                    let page = table[(p / ps) as usize];
+                    (page * h + g) * ps + p % ps
+                } else {
+                    g * ps // scratch page 0
+                });
+            }
+        }
+        out.push(("prior_rows", i32_bytes(&pr)));
+        out.push(("prior_len", (start as f32).to_le_bytes().to_vec()));
+        out.push(("last_row", i32_bytes(&[end - start - 1])));
+    }
     Ok(out)
 }
 
@@ -258,7 +304,8 @@ mod tests {
             plans[0].paged_kv,
             Some(PagedKv {
                 heads: 8,
-                page_size: 32
+                page_size: 32,
+                prior: 0
             })
         );
         let bad = progs(r#"{"decode:1": {"calls": [{"neff": "nope"}]}}"#);
@@ -305,6 +352,7 @@ mod tests {
         let kv = PagedKv {
             heads: 2,
             page_size: 32,
+            prior: 0,
         };
         let out = step_input_bytes(&named, 1, Some(&kv)).unwrap();
         let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
@@ -320,7 +368,11 @@ mod tests {
 
     #[test]
     fn prefill_chunk_shares_one_block_table() {
-        let kv = PagedKv { heads: 2, page_size: 4 };
+        let kv = PagedKv {
+            heads: 2,
+            page_size: 4,
+            prior: 0,
+        };
         let (pos, slots, table) = (vec![0, 1, 2, 3, 4, 5], vec![8, 9, 10, 11, 12, 13], vec![2, 3, 0]);
         let named: Vec<(&'static str, &[i32])> = vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
         let out = step_input_bytes(&named, 6, Some(&kv)).unwrap();
@@ -336,5 +388,38 @@ mod tests {
         let decode: Vec<(&'static str, &[i32])> =
             vec![("positions", &pos), ("slots", &slots), ("block_tables", &table)];
         assert!(step_input_bytes(&decode, 6, Some(&kv)).is_err());
+    }
+
+    #[test]
+    fn chunked_prefill_derives_prior_rows() {
+        // second chunk of a sequence on pages [2, 3, 5]: start 5, 2 real rows of a 4-row bucket
+        let kv = PagedKv {
+            heads: 2,
+            page_size: 4,
+            prior: 8,
+        };
+        let (pos, slots, table, lens) = (vec![5, 6, 7, 7], vec![13, 14, 0, 0], vec![2, 3, 5], vec![7]);
+        let named: Vec<(&'static str, &[i32])> = vec![
+            ("positions", &pos),
+            ("slots", &slots),
+            ("block_table", &table),
+            ("seq_lens", &lens),
+        ];
+        let out = step_input_bytes(&named, 4, Some(&kv)).unwrap();
+        let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
+        let ints = |b: Vec<u8>| {
+            b.chunks(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        // p 0..3 on page 2 -> head0 rows (2*2+0)*4+p = 16..19; p 4 on page 3 -> 24; p >= 5 -> scratch row 0
+        assert_eq!(ints(get("prior_rows"))[..8], [16, 17, 18, 19, 24, 0, 0, 0]);
+        // head 1: (2*2+1)*4+p = 20..23, page 3 -> 28, scratch row g*ps = 4
+        assert_eq!(ints(get("prior_rows"))[8..], [20, 21, 22, 23, 28, 4, 4, 4]);
+        assert_eq!(f32::from_le_bytes(get("prior_len")[..4].try_into().unwrap()), 5.0);
+        assert_eq!(ints(get("last_row")), vec![1]);
+        let no_lens: Vec<(&'static str, &[i32])> =
+            vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
+        assert!(step_input_bytes(&no_lens, 4, Some(&kv)).is_err());
     }
 }
