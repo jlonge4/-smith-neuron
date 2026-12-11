@@ -21,7 +21,8 @@
 //!   each step concurrently; rank 0's `next_tokens` is the result.
 //!
 //! v0 runtime choices that are optimization directions, not settled design:
-//! persistent per-rank threads (`pool::RankPool`; `USMITH_SCOPED_THREADS=1` restores a scoped thread per
+//! persistent per-rank threads (`pool::RankPool`; `USMITH_NRTA=1` queues every rank with `nrta_execute_schedule`
+//! from one thread instead; `USMITH_SCOPED_THREADS=1` restores a scoped thread per
 //! rank per call),
 //! synchronous `nrt_execute` (nrt_async.h next), and host-written inputs every
 //! step (device-side token feedback next).
@@ -95,6 +96,16 @@ unsafe extern "C" {
     fn nrt_destroy_tensor_set(set: *mut *mut NrtTensorSet);
     fn nrt_add_tensor_to_tensor_set(set: *mut NrtTensorSet, name: *const c_char, tensor: *mut NrtTensor) -> NrtStatus;
     fn nrt_execute(model: *mut NrtModel, inputs: *const NrtTensorSet, outputs: *mut NrtTensorSet) -> NrtStatus;
+    // nrt/nrt_async.h: queue an execution on the LNC's compute XU (queue 0); `ret` is written on completion
+    fn nrta_execute_schedule(
+        model: *mut NrtModel,
+        inputs: *const NrtTensorSet,
+        outputs: *mut NrtTensorSet,
+        queue: c_int,
+        ret: *mut NrtStatus,
+        seq: *mut u64,
+    ) -> NrtStatus;
+    fn nrta_is_completed(seq: u64, done: *mut bool) -> NrtStatus;
     fn nrt_tensor_allocate(
         placement: c_int,
         vnc: c_int,
@@ -296,6 +307,16 @@ impl LoadedNeff {
         )
     }
 
+    /// Queue this NEFF (nrt_async.h). `ret` must stay valid until the returned sequence completes.
+    fn schedule(&self, ret: *mut NrtStatus) -> Result<u64> {
+        let mut seq = 0u64;
+        ck(
+            unsafe { nrta_execute_schedule(self.model, self.in_set.0, self.out_set.0, 0, ret, &mut seq) },
+            "nrta_execute_schedule",
+        )?;
+        Ok(seq)
+    }
+
     pub fn info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }
@@ -385,6 +406,8 @@ pub struct NrtExecutor {
     programs: Vec<Program>,
     index: HashMap<(Phase, usize), Vec<usize>>,
     pool: Option<RankPool>,
+    /// USMITH_NRTA=1: queue every rank with nrta_execute_schedule from this thread and poll for completion
+    nrta: bool,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -550,6 +573,7 @@ impl NrtExecutor {
                 index,
                 pool: (m.tp > 1 && std::env::var("USMITH_SCOPED_THREADS").as_deref() != Ok("1"))
                     .then(|| RankPool::new(m.tp)),
+                nrta: std::env::var("USMITH_NRTA").as_deref() == Ok("1"),
                 _resident: resident,
             },
             info,
@@ -589,6 +613,10 @@ impl Executor for NrtExecutor {
             }
         }
         for (ci, ranks) in p.calls.iter().enumerate() {
+            if self.nrta {
+                schedule_and_wait(ranks).with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
+                continue;
+            }
             if ranks.len() == 1 {
                 ranks[0]
                     .execute()
@@ -637,6 +665,51 @@ impl Executor for NrtExecutor {
         out.read(buf, 0)?;
         Ok(v)
     }
+}
+
+/// Queue one call on every rank, then spin until all complete; each rank's completion status is checked.
+fn schedule_and_wait(ranks: &[LoadedNeff]) -> Result<()> {
+    const PENDING: NrtStatus = -1;
+    let mut rets = vec![PENDING; ranks.len()];
+    let mut seqs = Vec::with_capacity(ranks.len());
+    for (r, ln) in ranks.iter().enumerate() {
+        match ln.schedule(&mut rets[r]) {
+            Ok(s) => seqs.push(s),
+            Err(e) => {
+                let _ = wait_all(&seqs);
+                return Err(e.context(format!("rank {r}")));
+            }
+        }
+    }
+    wait_all(&seqs)?;
+    for (r, ret) in rets.iter().enumerate() {
+        if *ret != NRT_SUCCESS {
+            bail!("rank {r}: execution finished with NRT_STATUS {ret}");
+        }
+    }
+    Ok(())
+}
+
+fn wait_all(seqs: &[u64]) -> Result<()> {
+    const NRT_INVALID: NrtStatus = 2;
+    let t0 = std::time::Instant::now();
+    for &s in seqs {
+        loop {
+            let mut done = false;
+            let st = unsafe { nrta_is_completed(s, &mut done) };
+            if done {
+                break;
+            }
+            if st == NRT_INVALID {
+                bail!("nrta_is_completed: sequence {s} is not valid");
+            }
+            if t0.elapsed() > std::time::Duration::from_secs(60) {
+                bail!("sequence {s} not complete after 60 s");
+            }
+            std::hint::spin_loop();
+        }
+    }
+    Ok(())
 }
 
 impl Drop for NrtExecutor {
