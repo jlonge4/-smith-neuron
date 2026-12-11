@@ -51,6 +51,23 @@ def reference(camp, mcfg, path, prompts_ids, n):
     return outs
 
 
+def reference_hf(path, prompts_ids, n):
+    """Greedy continuations from HuggingFace in fp32 on CPU (torch): much faster than the NumPy CPU executor, so
+    GOAL's 2,048 forced positions (--tokens 512 on the 4 prompts) are practical. Same oracle family as
+    tests/test_qwen3_equivalence.py, which checks the CPU executor against HF."""
+    import torch
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(path, torch_dtype=torch.float32)
+    m.eval()
+    outs = []
+    with torch.no_grad():
+        for ids in prompts_ids:
+            g = m.generate(torch.tensor([ids]), max_new_tokens=n, min_new_tokens=n, do_sample=False,
+                           attention_mask=torch.ones(1, len(ids), dtype=torch.long))
+            outs.append(g[0, len(ids):].tolist())
+    return outs
+
+
 def engine_tokens(url, prompts_ids, n):
     outs = []
     for ids in prompts_ids:
@@ -96,6 +113,8 @@ def main():
     ap.add_argument("--url", required=True, help="the engine under test (usmith-serve)")
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--min-top1", type=float, default=0.99)
+    ap.add_argument("--ref", choices=["cpu", "hf"], default="cpu",
+                    help="reference: the campaign programs on the NumPy CPU executor, or HF fp32 (torch)")
     ap.add_argument("--ref-cache", help="JSON file for the reference tokens: read if present, else written")
     ap.add_argument("--model-path", help="HF snapshot (default: campaign.yaml model_path)")
     ap.add_argument("--forced", action="store_true", help="teacher-forced per-position agreement (see above)")
@@ -111,11 +130,12 @@ def main():
     tok = Tokenizer.from_file(f"{path}/tokenizer.json")
     ids = [tok.encode(p).ids for p in PROMPTS]
     cache = Path(a.ref_cache) if a.ref_cache else None
-    key = {"prompts": ids, "tokens": a.tokens}
+    key = {"prompts": ids, "tokens": a.tokens, **({"ref": "hf"} if a.ref == "hf" else {})}
     if cache and cache.exists() and json.loads(cache.read_text())["key"] == key:
         ref = json.loads(cache.read_text())["ref"]
     else:
-        ref = reference(camp, mcfg, path, ids, a.tokens)
+        ref = (reference_hf(path, ids, a.tokens) if a.ref == "hf"
+               else reference(camp, mcfg, path, ids, a.tokens))
         if cache:
             cache.write_text(json.dumps({"key": key, "ref": ref}))
     if a.forced:
