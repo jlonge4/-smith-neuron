@@ -21,7 +21,8 @@
 //!   each step concurrently; rank 0's `next_tokens` is the result.
 //!
 //! v0 runtime choices that are optimization directions, not settled design:
-//! one scoped thread per rank per step (persistent per-rank threads next),
+//! persistent per-rank threads (`pool::RankPool`; `USMITH_SCOPED_THREADS=1` restores a scoped thread per
+//! rank per call),
 //! synchronous `nrt_execute` (nrt_async.h next), and host-written inputs every
 //! step (device-side token feedback next).
 
@@ -33,6 +34,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use super::pool::{Job, RankPool};
 use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
 use crate::config::{Layout, ModelInfo};
@@ -382,6 +384,7 @@ pub struct NrtExecutor {
     // field order = drop order: programs before resident tensors
     programs: Vec<Program>,
     index: HashMap<(Phase, usize), Vec<usize>>,
+    pool: Option<RankPool>,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -545,6 +548,8 @@ impl NrtExecutor {
             NrtExecutor {
                 programs,
                 index,
+                pool: (m.tp > 1 && std::env::var("USMITH_SCOPED_THREADS").as_deref() != Ok("1"))
+                    .then(|| RankPool::new(m.tp)),
                 _resident: resident,
             },
             info,
@@ -591,20 +596,34 @@ impl Executor for NrtExecutor {
                 continue;
             }
             let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
-            let results: Vec<Result<()>> = std::thread::scope(|s| {
-                let hs: Vec<_> = ptrs
+            let results: Vec<Result<()>> = if let Some(pool) = &self.pool {
+                // run() returns only after every job finished, so the pointers outlive their use
+                let jobs: Vec<Job> = ptrs
                     .into_iter()
                     .map(|p| {
-                        s.spawn(move || {
+                        Box::new(move || {
                             let p = p;
                             unsafe { &*p.0 }.execute()
-                        })
+                        }) as Job
                     })
                     .collect();
-                hs.into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
-                    .collect()
-            });
+                pool.run(jobs)
+            } else {
+                std::thread::scope(|s| {
+                    let hs: Vec<_> = ptrs
+                        .into_iter()
+                        .map(|p| {
+                            s.spawn(move || {
+                                let p = p;
+                                unsafe { &*p.0 }.execute()
+                            })
+                        })
+                        .collect();
+                    hs.into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
+                        .collect()
+                })
+            };
             for (r, res) in results.into_iter().enumerate() {
                 res.with_context(|| format!("{}:{bucket} call {ci}, rank {r}", phase.as_str()))?;
             }
@@ -622,6 +641,7 @@ impl Executor for NrtExecutor {
 
 impl Drop for NrtExecutor {
     fn drop(&mut self) {
+        self.pool = None; // join the rank threads before unloading
         self.programs.clear();
         self._resident.clear();
         close();

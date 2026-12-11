@@ -2,6 +2,7 @@
 
 #[cfg(feature = "neuron")]
 pub mod nrt;
+pub mod pool;
 pub mod pyref;
 pub mod staged;
 
