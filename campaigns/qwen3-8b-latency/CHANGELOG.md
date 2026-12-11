@@ -3,6 +3,15 @@
 Numbers from earlier builds, moved out of the README. The newest results are in the README; the reason for
 each change is in `TACTICS.md` and the details in `STATUS.md`.
 
+## 2026-12-11 Decode context variants (T033)
+
+TP8, LNC1, ISL 1024 / OSL 512, `usmith bench`, 300 s per run, same box for both rows.
+
+| build | c=1 per-user tok/s p50 / TTFT p90 | c=8 per-user tok/s p50 / TTFT p90 / output tok/s |
+|---|---|---|
+| T033: + decode:<b>@c2048 | 115.3 / 0.065 s | 88.6 / 0.150 s / 691 |
+| control (T031 build) | 114.9 / 0.065 s | 79.3 / 0.150 s / 620 |
+
 ## 2026-12-11 Prefix-buffer variants, persistent rank threads, 1024-token chunk bucket (T029 to T031)
 
 TP8, LNC1, ISL 1024 / OSL 512, `usmith bench`, ~300 s per run.

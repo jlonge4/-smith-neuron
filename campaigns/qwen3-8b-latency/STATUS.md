@@ -363,3 +363,21 @@ To rebuild on a fresh box: the B=8 build (USMITH_TP=8 USMITH_DECODE_B=8 USMITH_K
 USMITH_TP4_CONTEXT=4096), step_tp_b1 (add-decode-step-tp), prefill 256c / 1024c with --chunked and the
 @p128 / @p1024 variants, mixed_256 (+ --prior 1024), then add_prefill_tp4 / add_mixed_tp4 /
 add_prior_variants / add_decode_ctx_variants; list only programs whose NEFF exists (T031 lesson).
+
+## 2026-12-11 Decode context variants, GOAL gate at 2,048 positions, floor correction (T033, T034)
+
+New box (same image), rebuilt from the recipe above.
+* T033 kept: `decode:<b>@c2048`. Same-box c=8 1024/512: 79.3 -> 88.6 tok/s per user, 620 -> 691 tok/s;
+  c=1 114.9 -> 115.3. Standalone B=8 step 13.21 -> 10.95 ms. The 1536 variant is slower at B=8 (12.35 ms) and is
+  not served; at B=1 it is the fastest (8.64 ms). Cause open.
+* GOAL gate: `logit_gate.py --ref hf --tokens 512 --forced --fp32-gaps` (4 prompts x 512 = 2,048 positions, HF fp32
+  reference) gives 0.9922, 16 misses, all fp32 near-ties (top-1/top-2 gap 0.016 to 0.160). This passes GOAL's
+  ">= 99% over 2,048 positions"; the old 256-position run (0.9883) could not resolve 99%. The free-running
+  64-token exact match still fails on "Trainium is" (token 5), as on main.
+* T034 dropped for now: USMITH_NRTA=1 deadlocks in the 8-rank collective bootstrap on the first request.
+* Floor correction: the 2.98 ms decode floor used roofs.json's 648 GB/s, measured on one core with its HBM
+  neighbor idle. Eight cores at that rate would need 5.2 TB/s; the chip spec is 2.9 TB/s (about 362 GB/s per core),
+  so the B=1 floor is about 5.3 ms plus collectives. Stream probe (load + sum, 512 MiB per core): 224 GB/s on 1
+  core, 213 GB/s per core with all 8 at once (1.70 TB/s total), limited by the kernel, not HBM. An 8-core copy
+  probe is needed to replace roofs.json.
+* Reference caches persist in /home/jlongen/usmith-cache (ref64.json, ref512hf.json).
