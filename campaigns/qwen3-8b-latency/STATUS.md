@@ -353,3 +353,13 @@ Next:
 2. Same variants for the mixed step's decode rows.
 3. USMITH_NRTA A/B, then step N+1 queued behind N with device-side token feedback.
 4. The B=1 gap left after (1): DMA below ideal efficiency (about 2.3 ms) and DMA idle (about 1.85 ms).
+
+## Paused 2026-12-11 04:45 UTC (box stopped)
+
+Resume from branch `chunked-prefill` at `0011f08` or later. Interrupted, not measured:
+* USMITH_NRTA=1 A/B: the server started; gates and the 120 s bench did not finish.
+* Decode context variants: step_tp / step_tp_b1 at USMITH_DECODE_CTX=1536 and 2048 were not compiled yet.
+To rebuild on a fresh box: the B=8 build (USMITH_TP=8 USMITH_DECODE_B=8 USMITH_KV_SEQS=8
+USMITH_TP4_CONTEXT=4096), step_tp_b1 (add-decode-step-tp), prefill 256c / 1024c with --chunked and the
+@p128 / @p1024 variants, mixed_256 (+ --prior 1024), then add_prefill_tp4 / add_mixed_tp4 /
+add_prior_variants / add_decode_ctx_variants; list only programs whose NEFF exists (T031 lesson).
