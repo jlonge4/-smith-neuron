@@ -166,27 +166,10 @@ def layer(i, *a):
         _LAYER[0] = ""
 
 
-def _layer(
-    i,
-    hp,
-    cp,
-    sp,
-    kv_rows,
-    bounds,
-    ln1,
-    wqkv,
-    q_norm,
-    k_norm,
-    wo,
-    ln2,
-    w_gate,
-    w_up,
-    w_down,
-    kc,
-    vc,
-    group,
-    prior=None,
-):
+def chunk_attention(i, hp, cp, sp, kv_rows, bounds, ln1, wqkv, q_norm, k_norm, wo, kc, vc, prior=None):
+    """Attention block of layer i for the C chunk rows: qkv (RMSNorm, qk-norm, RoPE), K/V written to the
+    cache at kv_rows, attention_cte (front-pad bounds, or the cached prefix when prior = (prior_rows,
+    prior_len)), o_proj. Returns this rank's partial o_proj output."""
     qkv_out = nl.ndarray(
         (1, C, TH * D), dtype=hp.dtype, buffer=nl.hbm, name=f"qkv_out{i}"
     )
@@ -250,6 +233,31 @@ def _layer(
             )
         o = output_projection_cte(attention=attn.reshape((1, HQ, D, C)), weight=wo[i])
         o = o[0] if isinstance(o, (list, tuple)) else o
+    return o
+
+
+def _layer(
+    i,
+    hp,
+    cp,
+    sp,
+    kv_rows,
+    bounds,
+    ln1,
+    wqkv,
+    q_norm,
+    k_norm,
+    wo,
+    ln2,
+    w_gate,
+    w_up,
+    w_down,
+    kc,
+    vc,
+    group,
+    prior=None,
+):
+    o = chunk_attention(i, hp, cp, sp, kv_rows, bounds, ln1, wqkv, q_norm, k_norm, wo, kc, vc, prior)
     a_total = all_reduce(priv(o, f"o_priv{i}"), group, f"a_total{i}")
     sbm = SbufManager(0, 200 * 1024)
     sbm.set_name_prefix(f"mlp{i}_")

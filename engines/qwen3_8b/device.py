@@ -163,24 +163,68 @@ def calls_step_tp(neff="step_tp", extra_bind=None):
         **{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")}, **(extra_bind or {})}}]
 
 
+def _add_rank_resident(m: dict, out: Path, name: str, make, dt: str):
+    """Write a small per-rank resident weight (make(rank) -> array) next to the manifest and list it."""
+    files = []
+    for r in range(m["tp"]):
+        a = make(r)
+        a.tofile(out / f"rank{r}" / f"{name}.bin")
+        files.append(f"rank{r}/{name}.bin")
+    m["resident"] = [x for x in m["resident"] if x["name"] != name] + [
+        {"name": name, "kind": "weight", "shape": list(a.shape), "dtype": dt, "bytes": a.nbytes, "files": files}]
+
+
+def add_mixed_tp4(manifest: dict, out, c: int) -> dict:
+    """Add the mixed:B program (kernels/mixed_tp: one back-padded C-row prefill chunk plus B decode rows per
+    step, NEFF neff/mixed_<c>/kernel.neff). The manifest must be a B-row build (its `mask` is [1, B, hq, 1]);
+    the head's [B + 1, 1] vocab_base is written as vocab_base_m."""
+    out, m = Path(out), dict(manifest)
+    vr = V // m["tp"]
+    _add_rank_resident(m, out, "vocab_base_m", lambda r: np.full((B + 1, 1), r * vr, np.float32), "fp32")
+    m["neffs"] = {**m["neffs"], f"mixed_{c}": f"neff/mixed_{c}/kernel.neff"}
+    bind = {**{f"{k}_{i}": f"l{i}.{k}" for i in range(LAYERS) for k in ("k_cache", "v_cache")},
+            "block_tables": "block_tables_hm", "vocab_base": "vocab_base_m", "output_0": "next_tokens"}
+    m["programs"] = {**m["programs"], f"mixed:{B}": {
+        "calls": [{"neff": f"mixed_{c}", "ranks": TP4, "bind": bind}],
+        "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4, "prior": prefill_prior(c, True), "chunk": c}}}
+    m["mixed_chunk"] = c
+    return m
+
+
+def compile_mixed_tp4(out_dir, c, n_layers=LAYERS, tp=TP4):
+    """Compile the mixed NEFF (C chunk rows + B decode rows) into out_dir (NKI_ARTIFACTS_DIR must be out_dir)."""
+    import importlib.util
+
+    import nki
+
+    from .kernels import mixed_tp as X
+    prior = prefill_prior(c, True)
+    src = Path(out_dir) / "mixed_kernel.py"
+    src.write_text(X.mixed_source(c, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior))
+    spec = importlib.util.spec_from_file_location(f"qwen3_mixed_{c}_kernel", src)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {src}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    args = X.example_args(c, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior)
+    try:
+        getattr(nki, "multi_rank_execute")(mod.mixed, world_size=tp,  # noqa: B009
+                                           per_rank_inputs=[(args, {}) for _ in range(tp)])
+    except ImportError as e:
+        if not (Path(out_dir) / "kernel.neff").exists():
+            raise
+        print(f"compiled mixed_{c} ({e.__cause__ or e})")
+
+
 def add_decode_step_tp(manifest: dict, out, b: int, neff_rel: str) -> dict:
     """Add a decode:b program running another fused step NEFF (compiled with USMITH_DECODE_B=b and the
     manifest's USMITH_KV_SEQS, so it shares the resident KV caches and weights). Its B-shaped residents
     (mask [1, b, hq, 1], vocab_base [b, 1]) are written as mask_b<b> / vocab_base_b<b>. b = 1 also routes
     one-token prefill through it (prefill:1)."""
     out, m = Path(out), dict(manifest)
-    tp, vr = m["tp"], V // m["tp"]
-    res = [x for x in m["resident"] if x["name"] not in (f"mask_b{b}", f"vocab_base_b{b}")]
-    for name, make, dt in ((f"mask_b{b}", lambda r: np.ones((1, b, HQ_PER_RANK, 1), np.uint8), "uint8"),
-                           (f"vocab_base_b{b}", lambda r: np.full((b, 1), r * vr, np.float32), "fp32")):
-        files = []
-        for r in range(tp):
-            a = make(r)
-            a.tofile(out / f"rank{r}" / f"{name}.bin")
-            files.append(f"rank{r}/{name}.bin")
-        res.append({"name": name, "kind": "weight", "shape": list(a.shape), "dtype": dt, "bytes": a.nbytes,
-                    "files": files})
-    m["resident"] = res
+    vr = V // m["tp"]
+    _add_rank_resident(m, out, f"mask_b{b}", lambda r: np.ones((1, b, HQ_PER_RANK, 1), np.uint8), "uint8")
+    _add_rank_resident(m, out, f"vocab_base_b{b}", lambda r: np.full((b, 1), r * vr, np.float32), "fp32")
     key = f"step_tp_b{b}"
     m["neffs"] = {**m["neffs"], key: neff_rel}
     progs = dict(m["programs"])
@@ -786,6 +830,14 @@ def main(argv=None):
     pm.add_argument("manifest")
     pm.add_argument("--buckets", type=int, nargs="+", default=list(PREFILL_BUCKETS_TP4))
     pm.add_argument("--chunked", action="store_true")
+    cm = sub.add_parser("compile-mixed-tp4")
+    cm.add_argument("chunk", type=int)
+    cm.add_argument("out")
+    cm.add_argument("--tp", type=int, default=TP4)
+    cm.add_argument("--layers", type=int, default=LAYERS)
+    am = sub.add_parser("add-mixed-tp4", help="add the mixed:B program to a B-row manifest")
+    am.add_argument("manifest")
+    am.add_argument("chunk", type=int)
     pd = sub.add_parser("add-decode-step-tp", help="add a decode:B fused step sharing the manifest's caches")
     pd.add_argument("manifest")
     pd.add_argument("b", type=int)
@@ -796,6 +848,11 @@ def main(argv=None):
     elif a.cmd == "add-prefill-tp4":
         mp = Path(a.manifest)
         mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text()), tuple(a.buckets), a.chunked), indent=1))
+    elif a.cmd == "compile-mixed-tp4":
+        compile_mixed_tp4(a.out, a.chunk, a.layers, a.tp)
+    elif a.cmd == "add-mixed-tp4":
+        mp = Path(a.manifest)
+        mp.write_text(json.dumps(add_mixed_tp4(json.loads(mp.read_text()), mp.parent, a.chunk), indent=1))
     elif a.cmd == "add-decode-step-tp":
         mp = Path(a.manifest)
         mp.write_text(json.dumps(add_decode_step_tp(json.loads(mp.read_text()), mp.parent, a.b, a.neff), indent=1))

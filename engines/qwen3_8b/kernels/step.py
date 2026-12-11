@@ -182,8 +182,9 @@ def head_tp(x, norm, lm_head_shard, vocab_base):
     return head_tp_body(x, norm, lm_head_shard, vocab_base, ncc.ReplicaGroup([list(range(TP4))]))
 
 
-def head_tp_body(x, norm, lm_head_shard, vocab_base, group):
-    vr, tp = lm_head_shard.shape[1], TP4
+def head_tp_body(x, norm, lm_head_shard, vocab_base, group, n=None):
+    """n rows (default B); vocab_base is [n, 1]."""
+    vr, tp, B = lm_head_shard.shape[1], TP4, (globals()["B"] if n is None else n)
     xp = nl.ndarray((B, H), dtype=x.dtype, buffer=nl.hbm, name="head_x")
     nl.store(xp, value=nl.load(x.reshape((B, H))))
     with _private_shared_hbm():
