@@ -59,7 +59,10 @@ FUSED_STEP = HEAD_TP and os.environ.get("USMITH_FUSED_STEP", "1") == "1"
 CTX_TP4 = int(os.environ.get("USMITH_TP4_CONTEXT", "2048"))
 PAGE_TP4 = 16
 MAX_PAGES_TP4 = CTX_TP4 // PAGE_TP4
-NUM_PAGES_TP4 = max(2, B) * MAX_PAGES_TP4 + 1  # max(2, B) full-length sequences
+# Full-length sequences the KV cache holds (USMITH_KV_SEQS, default max(2, B)). Decode NEFFs of different B share
+# one cache when they are compiled with the same value (see add_decode_step_tp).
+KV_SEQS_TP4 = int(os.environ.get("USMITH_KV_SEQS", str(max(2, B))))
+NUM_PAGES_TP4 = KV_SEQS_TP4 * MAX_PAGES_TP4 + 1
 MAX_POS_TP4 = CTX_TP4
 
 
@@ -153,11 +156,42 @@ def example_args_step_tp(n_layers=LAYERS):
             *example_args("head_tp", MAX_POS_TP4)[1:]]
 
 
-def calls_step_tp():
+def calls_step_tp(neff="step_tp", extra_bind=None):
     """One call per decode step: the fused step_tp NEFF."""
-    return [{"neff": "step_tp", "ranks": TP4, "bind": {
+    return [{"neff": neff, "ranks": TP4, "bind": {
         "pos_ids": "positions_f32", "block_tables": "block_tables_hm", "output_0": "next_tokens",
-        **{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")}}}]
+        **{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")}, **(extra_bind or {})}}]
+
+
+def add_decode_step_tp(manifest: dict, out, b: int, neff_rel: str) -> dict:
+    """Add a decode:b program running another fused step NEFF (compiled with USMITH_DECODE_B=b and the
+    manifest's USMITH_KV_SEQS, so it shares the resident KV caches and weights). Its B-shaped residents
+    (mask [1, b, hq, 1], vocab_base [b, 1]) are written as mask_b<b> / vocab_base_b<b>. b = 1 also routes
+    one-token prefill through it (prefill:1)."""
+    out, m = Path(out), dict(manifest)
+    tp, vr = m["tp"], V // m["tp"]
+    res = [x for x in m["resident"] if x["name"] not in (f"mask_b{b}", f"vocab_base_b{b}")]
+    for name, make, dt in ((f"mask_b{b}", lambda r: np.ones((1, b, HQ_PER_RANK, 1), np.uint8), "uint8"),
+                           (f"vocab_base_b{b}", lambda r: np.full((b, 1), r * vr, np.float32), "fp32")):
+        files = []
+        for r in range(tp):
+            a = make(r)
+            a.tofile(out / f"rank{r}" / f"{name}.bin")
+            files.append(f"rank{r}/{name}.bin")
+        res.append({"name": name, "kind": "weight", "shape": list(a.shape), "dtype": dt, "bytes": a.nbytes,
+                    "files": files})
+    m["resident"] = res
+    key = f"step_tp_b{b}"
+    m["neffs"] = {**m["neffs"], key: neff_rel}
+    progs = dict(m["programs"])
+    progs[f"decode:{b}"] = {"calls": calls_step_tp(key, {"mask": f"mask_b{b}", "vocab_base": f"vocab_base_b{b}"}),
+                            "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}}
+    if b == 1:
+        progs["prefill:1"] = {"same_as": "decode:1"}
+        m["prefill_buckets"] = sorted({1, *m["prefill_buckets"]})
+    m["programs"] = progs
+    m["decode_buckets"] = sorted({b, *m["decode_buckets"]})
+    return m
 
 
 def example_args_tp4():
@@ -752,12 +786,19 @@ def main(argv=None):
     pm.add_argument("manifest")
     pm.add_argument("--buckets", type=int, nargs="+", default=list(PREFILL_BUCKETS_TP4))
     pm.add_argument("--chunked", action="store_true")
+    pd = sub.add_parser("add-decode-step-tp", help="add a decode:B fused step sharing the manifest's caches")
+    pd.add_argument("manifest")
+    pd.add_argument("b", type=int)
+    pd.add_argument("neff", help="NEFF path relative to the manifest")
     a = ap.parse_args(argv)
     if a.cmd == "compile-prefill-tp4":
         compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp, a.chunked)
     elif a.cmd == "add-prefill-tp4":
         mp = Path(a.manifest)
         mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text()), tuple(a.buckets), a.chunked), indent=1))
+    elif a.cmd == "add-decode-step-tp":
+        mp = Path(a.manifest)
+        mp.write_text(json.dumps(add_decode_step_tp(json.loads(mp.read_text()), mp.parent, a.b, a.neff), indent=1))
     elif a.cmd == "compile":
         compile_part(a.part, a.out, tp=a.tp)
     elif a.cmd == "build-tp4":
