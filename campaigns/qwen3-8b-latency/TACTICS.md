@@ -150,3 +150,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: 72 all-reduces per step; each HBM path had a private-HBM store before and a shared-to-private copy after (8 KB each)
 - lesson: Per collective the SBUF path is slower (1-layer: 33.0 vs 29.8 us after attention, 12.2 vs 9.4 after MLP) but it drops two HBM copies and their waits: 1-layer device 288 -> 281 us; step NEFF 9475 -> 9273 us timed (2 x 30 runs); server 9.43 -> 9.19 ms. Gates unchanged.
 - evidence: `bench/tp8_arsbuf_lnc1_ctx4096_isl3500_osl512.jsonl: interactivity p90 107.22, TTFT p90 0.215 s`, `bench/tp8_arsbuf_lnc1_ctx4096_isl3500_stats.json: decode exec p50 9188 us over 31946 steps`, `logit gate forced 0.9922; recall 2007/3006/3492`
+
+## T026 [kernel] gpt_oss fork DMA knobs for the attention weight loads: VLLM_NEURON_MEGA_QKV_DMA_ENGINE (static, auto), QKV_P2, WOUT_DMA_ENGINE (sync, swdge, none), WOUT_MERGE_HEADS -- **dropped**
+- when: 2026-12-11T00:07:23+00:00, commit `e7e6434`
+- TP8 step NEFF us (nrt_time_tp median of 30): 9266.0 -> 9231.0 (-0.4%)
+- entitlement: wqkv and wo load at 203 and 211 GB/s vs 268 to 320 GB/s for the MLP weights
+- lesson: 1-layer device time 273.5 to 289.9 us vs 285.6 base, inside the +-7 us profile noise; on the full step NEFF QKV static 9228/9233 us, merge heads 9254/9356, WOUT sync 9335/9408, all three 9239/9333, against base 9263 to 9380 in the same runs. QKV_P2 does not compile on trn2 (dma_copy priority needs NeuronCore-v4). No knob moves the step beyond run-to-run spread. Phase split of the layer: all-reduce 1 takes 28 to 41 us on every rank (12 us for all-reduce 2) because w_gate prefetch shares the DMA queues with it.
+- evidence: `sweep.sh and sw36.sh on cores 0-7; l1_check rel 0.0054 for every compiled config`
