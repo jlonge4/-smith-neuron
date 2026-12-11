@@ -25,8 +25,10 @@ B = S.B  # decode rows: the build's USMITH_DECODE_B
 
 def _copy_rows(src, r0, n, name, shape=None):
     """Private HBM copy of rows [r0, r0 + n) of a 1-D or 2-D HBM tensor (optionally reshaped)."""
-    flat = src.reshape((src.shape[0], -1)) if len(src.shape) > 1 else src.reshape((src.shape[0], 1))
-    w = flat.shape[1]
+    w = 1
+    for d in src.shape[1:]:
+        w *= d
+    flat = src.reshape((src.shape[0], w))
     dst = nl.ndarray((n, w), dtype=src.dtype, buffer=nl.hbm, name=name)
     nisa.dma_copy(dst=dst, src=flat[r0 : r0 + n, 0:w])
     return dst.reshape(shape) if shape else dst
