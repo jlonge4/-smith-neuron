@@ -124,7 +124,8 @@ async fn main() -> Result<()> {
         a.max_running,
         info.eos_id.clone(),
     )
-    .with_back_pad(info.prefill_back_pad);
+    .with_back_pad(info.prefill_back_pad)
+    .with_mixed(info.mixed_chunk);
     let log = engine.log.clone();
     let (tx, rx) = mpsc::channel::<Cmd>();
     let worker = std::thread::Builder::new()

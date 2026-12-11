@@ -9,6 +9,8 @@ pub mod staged;
 pub enum Phase {
     Prefill,
     Decode,
+    /// One prefill chunk plus the decode rows in one step (continuous batching).
+    Mixed,
 }
 
 impl Phase {
@@ -16,6 +18,7 @@ impl Phase {
         match self {
             Phase::Prefill => "prefill",
             Phase::Decode => "decode",
+            Phase::Mixed => "mixed",
         }
     }
 }
@@ -26,12 +29,17 @@ impl Phase {
 /// is the one sequence's block table (`block_table`, length max_pages_per_seq).
 /// Decode: `block_tables` is `bucket x max_pages_per_seq` row-major and
 /// `seq_lens` is set.
+/// Mixed (`bucket` = decode rows B): `tokens, positions, slots` have chunk + B rows (the back-padded
+/// chunk first), `block_tables` is the decode rows' tables (B x max_pages_per_seq), `chunk_table` the
+/// chunk sequence's table and `seq_lens` = [chunk start + real chunk rows].
 pub struct StepInputs<'a> {
     pub tokens: &'a [i32],
     pub positions: &'a [i32],
     pub slots: &'a [i32],
     pub block_tables: &'a [i32],
     pub seq_lens: Option<&'a [i32]>,
+    /// Mixed steps: the chunk sequence's block table.
+    pub chunk_table: Option<&'a [i32]>,
 }
 
 impl StepInputs<'_> {
@@ -53,6 +61,11 @@ impl StepInputs<'_> {
             Phase::Decode => {
                 v.push(("block_tables", self.block_tables));
                 v.push(("seq_lens", self.seq_lens.expect("decode step without seq_lens")));
+            }
+            Phase::Mixed => {
+                v.push(("block_tables", self.block_tables));
+                v.push(("block_table", self.chunk_table.expect("mixed step without chunk_table")));
+                v.push(("seq_lens", self.seq_lens.expect("mixed step without seq_lens")));
             }
         }
         v

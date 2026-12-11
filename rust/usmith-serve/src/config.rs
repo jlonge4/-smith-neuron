@@ -30,6 +30,9 @@ pub struct ModelInfo {
     /// Prefill programs take back-padded chunks that attend to the cached prefix (chunked prefill).
     #[serde(default)]
     pub prefill_back_pad: bool,
+    /// Chunk rows of the mixed:B program (continuous batching), if the manifest has one.
+    #[serde(default)]
+    pub mixed_chunk: Option<usize>,
 }
 
 pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {

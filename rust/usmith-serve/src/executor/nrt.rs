@@ -357,6 +357,8 @@ struct Manifest {
     #[serde(default)]
     prefill_back_pad: bool,
     #[serde(default)]
+    mixed_chunk: Option<usize>,
+    #[serde(default)]
     neffs: HashMap<String, String>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
@@ -535,6 +537,7 @@ impl NrtExecutor {
             vocab: m.vocab,
             eos_id: m.eos_id,
             prefill_back_pad: m.prefill_back_pad,
+            mixed_chunk: m.mixed_chunk,
         };
         Ok((
             NrtExecutor {

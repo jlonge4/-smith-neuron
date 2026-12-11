@@ -66,6 +66,9 @@ pub struct PagedKv {
     /// Prior (cached-prefix) positions a chunked prefill program gathers; 0 = none.
     #[serde(default)]
     pub prior: usize,
+    /// Mixed programs: rows of the prefill chunk (the step has chunk + bucket rows); 0 = not mixed.
+    #[serde(default)]
+    pub chunk: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -108,6 +111,7 @@ pub fn parse_key(k: &str) -> Result<(Phase, usize)> {
     let phase = match p {
         "decode" => Phase::Decode,
         "prefill" => Phase::Prefill,
+        "mixed" => Phase::Mixed,
         _ => bail!("unknown phase {p}"),
     };
     Ok((phase, b.parse()?))
@@ -212,8 +216,10 @@ pub fn step_input_bytes(
         Some(t) => (t, bucket),
         None => (get("block_table").context("paged_kv needs block tables")?, 1),
     };
-    if table.len() % seqs != 0 || slots.len() != bucket || pos.len() != bucket {
-        bail!("paged_kv: inputs do not have {bucket} rows");
+    // Mixed: chunk rows then `bucket` decode rows; the chunk's own table is `block_table`.
+    let rows = kv.chunk + bucket;
+    if table.len() % seqs != 0 || slots.len() != rows || pos.len() != rows {
+        bail!("paged_kv: inputs do not have {rows} rows");
     }
     let mpp = table.len() / seqs;
     let (h, ps) = (kv.heads as i32, kv.page_size as i32);
@@ -234,16 +240,23 @@ pub fn step_input_bytes(
         .collect();
     out.push(("kv_rows", i32_bytes(&rows)));
     if kv.prior > 0 {
-        if seqs != 1 {
-            bail!("paged_kv.prior is for prefill programs (one block table)");
-        }
+        let (table, chunk_rows) = if kv.chunk > 0 {
+            (
+                get("block_table").context("mixed paged_kv needs the chunk's block_table")?,
+                kv.chunk,
+            )
+        } else if seqs == 1 {
+            (table, bucket)
+        } else {
+            bail!("paged_kv.prior is for prefill or mixed programs");
+        };
         let start = pos[0];
         let end = get("seq_lens")
             .and_then(|l| l.first().copied())
             .context("paged_kv.prior needs seq_lens")?;
-        if end <= start || (end - start) as usize > bucket || start as usize > kv.prior {
+        if end <= start || (end - start) as usize > chunk_rows || start as usize > kv.prior {
             bail!(
-                "paged_kv.prior: chunk [{start}, {end}) does not fit {bucket} rows after {} prior",
+                "paged_kv.prior: chunk [{start}, {end}) does not fit {chunk_rows} rows after {} prior",
                 kv.prior
             );
         }
@@ -305,7 +318,8 @@ mod tests {
             Some(PagedKv {
                 heads: 8,
                 page_size: 32,
-                prior: 0
+                prior: 0,
+                chunk: 0,
             })
         );
         let bad = progs(r#"{"decode:1": {"calls": [{"neff": "nope"}]}}"#);
@@ -353,6 +367,7 @@ mod tests {
             heads: 2,
             page_size: 32,
             prior: 0,
+            chunk: 0,
         };
         let out = step_input_bytes(&named, 1, Some(&kv)).unwrap();
         let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
@@ -372,6 +387,7 @@ mod tests {
             heads: 2,
             page_size: 4,
             prior: 0,
+            chunk: 0,
         };
         let (pos, slots, table) = (vec![0, 1, 2, 3, 4, 5], vec![8, 9, 10, 11, 12, 13], vec![2, 3, 0]);
         let named: Vec<(&'static str, &[i32])> = vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
@@ -397,6 +413,7 @@ mod tests {
             heads: 2,
             page_size: 4,
             prior: 8,
+            chunk: 0,
         };
         let (pos, slots, table, lens) = (vec![5, 6, 7, 7], vec![13, 14, 0, 0], vec![2, 3, 5], vec![7]);
         let named: Vec<(&'static str, &[i32])> = vec![
@@ -421,5 +438,40 @@ mod tests {
         let no_lens: Vec<(&'static str, &[i32])> =
             vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
         assert!(step_input_bytes(&no_lens, 4, Some(&kv)).is_err());
+    }
+
+    #[test]
+    fn mixed_derives_decode_and_chunk_inputs() {
+        // chunk of 4 rows (2 real, start 5, pages [2, 3]) + 2 decode rows (pages [6] and [7])
+        let kv = PagedKv {
+            heads: 1,
+            page_size: 4,
+            prior: 8,
+            chunk: 4,
+        };
+        let pos = vec![5, 6, 7, 7, 3, 0];
+        let slots = vec![13, 14, 0, 0, 27, 0];
+        let dec_tables = vec![6, 0, 7, 0];
+        let ctable = vec![2, 3];
+        let lens = vec![7];
+        let named: Vec<(&'static str, &[i32])> = vec![
+            ("positions", &pos),
+            ("slots", &slots),
+            ("block_tables", &dec_tables),
+            ("block_table", &ctable),
+            ("seq_lens", &lens),
+        ];
+        let out = step_input_bytes(&named, 2, Some(&kv)).unwrap();
+        let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
+        let ints = |b: Vec<u8>| {
+            b.chunks(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ints(get("kv_rows")), vec![13, 14, 0, 0, 27, 0]);
+        assert_eq!(ints(get("block_tables_hm")), vec![6, 0, 7, 0]);
+        assert_eq!(ints(get("prior_rows")), vec![8, 9, 10, 11, 12, 0, 0, 0]);
+        assert_eq!(ints(get("last_row")), vec![1]);
+        assert!(step_input_bytes(&named, 3, Some(&kv)).is_err()); // wrong row count
     }
 }
