@@ -176,7 +176,9 @@ HEAD_BIG = float(1 << 24)  # above any vocab index; float32 holds every index be
 def head_tp(x, norm, lm_head_shard, vocab_base):
     """Vocab-sharded head. Each rank scores only its V/TP columns of lm_head (155 MB at TP8 instead of
     the full 1.24 GB), then the ranks all-gather (max, global index) and every rank picks the global
-    argmax, lowest index on ties. vocab_base is [B, 1] float32 filled with rank * V/TP."""
+    argmax. Ties: within a shard cascaded_max's rule (not always the lowest index), across ranks the lowest
+    index; on exactly equal bf16 logits this can pick a different (equally valid) token than the old head.
+    vocab_base is [B, 1] float32 filled with rank * V/TP."""
     return head_tp_body(x, norm, lm_head_shard, vocab_base, ncc.ReplicaGroup([list(range(TP4))]))
 
 
