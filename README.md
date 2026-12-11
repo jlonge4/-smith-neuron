@@ -48,6 +48,7 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 
 | config | interactivity p90 | time per token | TTFT p90 | runs |
 |---|---|---|---|---|
+| TP8, 8 cores, one NEFF per step | 108.0 tok/s (107.3 to 108.2) | 9.21 ms | 0.066 s | 3 (300 s each, 63 requests each) |
 | TP4, 4 cores | 54.3 tok/s | 18.4 ms | 0.106 s | 1 (304 s, 32 requests) |
 | TP1, 1 core (prefill one token per step) | 22.8 tok/s | 43.9 ms | 44.9 s | 2 |
 

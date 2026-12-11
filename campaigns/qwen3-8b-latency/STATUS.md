@@ -280,3 +280,22 @@ NEFF launch cost 0.4 to 0.6 ms over its device time; removing two launches took 
 9.43 ms, ISL 3500 interactivity p90 96.2 -> 105.7 tok/s (T024). Gates unchanged. Dropped: separate SBUF
 ranges for attention and MLP (T023). SBUF all-reduce (default): 9.43 -> 9.19 ms, 107.2 tok/s p90 (T025). Next: the 87 us
 per-layer DMA idle and the wqkv / wo load efficiency (203 and 211 GB/s).
+
+## 2026-12-11 Primary metric (GOAL: ISL 1024 / OSL 512, concurrency 1, median of 3)
+
+TP8 LNC1 v5 (one NEFF per step, vocab-sharded head, SBUF all-reduce): p90 interactivity 107.32, 108.15,
+107.98 tok/s (median 107.98, spread 0.84); TTFT p90 0.066 s; decode exec p50 9212 us over 98116 steps
+(`bench/tp8_v5_lnc1_ctx4096_isl1024_osl512_r{1,2,3}.jsonl`). Fresh-subagent review of T022/T024/T025: no
+correctness bugs (one note: tie order on exactly equal logits can differ from the old head; docstring fixed).
+Load-engine knob sweep dropped (T026).
+
+Gate status: free-running logit gate fails on "Trainium is" (diverges at token 5), as it did before these
+changes; teacher-forced top-1 0.9922 over 256 positions (GOAL asks for 2,048). No tuned vllm-neuron or
+sglang-neuron baseline at ISL 1024 is recorded yet (only vllm-neuron 0.24 at ISL 3500: 70.9 ms per token).
+
+Questions for the human:
+* The free-running gate needs identical greedy tokens for 64 tokens on every gate prompt; "Trainium is"
+  diverges at a near-tie at token 5 against the fp32 HuggingFace reference. Keep fp32 as the reference, or
+  use a bf16 reference?
+* GOAL's budget is 4 NeuronCores; TP8 at LNC1 uses 8 physical cores, the same hardware as TP4 at LNC2.
+  Count TP8 LNC1 as within budget?
