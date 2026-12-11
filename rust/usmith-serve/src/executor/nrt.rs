@@ -381,7 +381,7 @@ struct Program {
 pub struct NrtExecutor {
     // field order = drop order: programs before resident tensors
     programs: Vec<Program>,
-    index: HashMap<(Phase, usize), usize>,
+    index: HashMap<(Phase, usize), Vec<usize>>,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -523,8 +523,10 @@ impl NrtExecutor {
         }
 
         let mut names: HashMap<usize, String> = HashMap::new();
-        for (k, i) in &index {
-            names.entry(*i).or_insert_with(|| format!("{}:{}", k.0.as_str(), k.1));
+        for (k, v) in &index {
+            for i in v {
+                names.entry(*i).or_insert_with(|| format!("{}:{}", k.0.as_str(), k.1));
+            }
         }
         let mut programs = Vec::with_capacity(plans.len());
         for (i, plan) in plans.iter().enumerate() {
@@ -553,10 +555,18 @@ impl NrtExecutor {
 
 impl Executor for NrtExecutor {
     fn run(&mut self, phase: Phase, bucket: usize, inputs: &StepInputs) -> Result<Vec<i32>> {
-        let p = &self.programs[*self
+        let variants = self
             .index
             .get(&(phase, bucket))
-            .with_context(|| format!("no program {}:{bucket}", phase.as_str()))?];
+            .with_context(|| format!("no program {}:{bucket}", phase.as_str()))?;
+        // chunked programs come in prefix-buffer sizes: run the smallest that holds the chunk's start
+        let i = if variants.len() == 1 {
+            variants[0]
+        } else {
+            let prior_of = |i: usize| self.programs[i].paged_kv.as_ref().map_or(0, |p| p.prior);
+            staged::pick(variants, prior_of, inputs.positions[0])
+        };
+        let p = &self.programs[i];
         let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;
         for ins in &p.inputs {
             for (name, b) in &bytes {

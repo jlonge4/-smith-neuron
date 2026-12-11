@@ -191,14 +191,39 @@ def add_mixed_tp4(manifest: dict, out, c: int) -> dict:
     return m
 
 
-def compile_mixed_tp4(out_dir, c, n_layers=LAYERS, tp=TP4):
-    """Compile the mixed NEFF (C chunk rows + B decode rows) into out_dir (NKI_ARTIFACTS_DIR must be out_dir)."""
+def add_prior_variants(manifest: dict, priors, prefill_neff="neff/prefill_{c}c_p{p}/kernel.neff",
+                       mixed_neff="neff/mixed_{c}_p{p}/kernel.neff") -> dict:
+    """For each chunked program (prefill:<c> with paged_kv.prior, mixed:<B>), add variants `<key>@p<p>` whose
+    NEFF gathers and attends over a p-position prefix buffer instead of the full context. The executor runs
+    the smallest variant whose buffer holds the chunk's start (staged::pick), so short prefixes pay less."""
+    m = dict(manifest)
+    progs, neffs = dict(m["programs"]), dict(m["neffs"])
+    for key, prog in m["programs"].items():
+        kv = prog.get("paged_kv") or {}
+        if "@" in key or not kv.get("prior"):
+            continue
+        phase = key.split(":")[0]
+        c = kv.get("chunk") or int(key.split(":")[1])
+        for p in priors:
+            if p >= kv["prior"]:
+                continue
+            nk = f"{prog['calls'][0]['neff']}_p{p}"
+            neffs[nk] = (mixed_neff if phase == "mixed" else prefill_neff).format(c=c, p=p)
+            progs[f"{key}@p{p}"] = {**prog, "calls": [{**prog["calls"][0], "neff": nk}],
+                                    "paged_kv": {**kv, "prior": p}}
+    m["programs"], m["neffs"] = progs, neffs
+    return m
+
+
+def compile_mixed_tp4(out_dir, c, n_layers=LAYERS, tp=TP4, prior=None):
+    """Compile the mixed NEFF (C chunk rows + B decode rows) into out_dir (NKI_ARTIFACTS_DIR must be out_dir).
+    `prior` overrides the prefix-buffer size (see add_prior_variants)."""
     import importlib.util
 
     import nki
 
     from .kernels import mixed_tp as X
-    prior = prefill_prior(c, True)
+    prior = prefill_prior(c, True) if prior is None else prior
     src = Path(out_dir) / "mixed_kernel.py"
     src.write_text(X.mixed_source(c, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior))
     spec = importlib.util.spec_from_file_location(f"qwen3_mixed_{c}_kernel", src)
@@ -773,11 +798,12 @@ def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4, chunked=False) 
     return m
 
 
-def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS, tp=TP4, chunked=False):
+def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS, tp=TP4, chunked=False, prior=None):
     """Compile the prefill NEFF for one bucket into out_dir (NKI_ARTIFACTS_DIR must be out_dir). `tp` and
     `n_layers` other than 4 and 36 are for device checks (TP8, one layer against NumPy). `chunked`: attend to
-    the cached prefix (see prefill_prior)."""
-    prior = prefill_prior(bucket, chunked)
+    the cached prefix (see prefill_prior); `prior` overrides the prefix-buffer size (a variant for short
+    prefixes, see add_prior_variants)."""
+    prior = prefill_prior(bucket, chunked) if prior is None else prior
     import importlib.util
 
     import nki
@@ -826,6 +852,7 @@ def main(argv=None):
     pc.add_argument("--tp", type=int, default=TP4)
     pc.add_argument("--layers", type=int, default=LAYERS)
     pc.add_argument("--chunked", action="store_true", help="attend to the cached prefix (back-padded chunks)")
+    pc.add_argument("--prior", type=int, help="prefix-buffer size (default: context - bucket)")
     pm = sub.add_parser("add-prefill-tp4", help="add prefill programs to an existing TP4 manifest")
     pm.add_argument("manifest")
     pm.add_argument("--buckets", type=int, nargs="+", default=list(PREFILL_BUCKETS_TP4))
@@ -835,6 +862,7 @@ def main(argv=None):
     cm.add_argument("out")
     cm.add_argument("--tp", type=int, default=TP4)
     cm.add_argument("--layers", type=int, default=LAYERS)
+    cm.add_argument("--prior", type=int, help="prefix-buffer size (default: context - chunk)")
     am = sub.add_parser("add-mixed-tp4", help="add the mixed:B program to a B-row manifest")
     am.add_argument("manifest")
     am.add_argument("chunk", type=int)
@@ -844,12 +872,12 @@ def main(argv=None):
     pd.add_argument("neff", help="NEFF path relative to the manifest")
     a = ap.parse_args(argv)
     if a.cmd == "compile-prefill-tp4":
-        compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp, a.chunked)
+        compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp, a.chunked, a.prior)
     elif a.cmd == "add-prefill-tp4":
         mp = Path(a.manifest)
         mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text()), tuple(a.buckets), a.chunked), indent=1))
     elif a.cmd == "compile-mixed-tp4":
-        compile_mixed_tp4(a.out, a.chunk, a.layers, a.tp)
+        compile_mixed_tp4(a.out, a.chunk, a.layers, a.tp, a.prior)
     elif a.cmd == "add-mixed-tp4":
         mp = Path(a.manifest)
         mp.write_text(json.dumps(add_mixed_tp4(json.loads(mp.read_text()), mp.parent, a.chunk), indent=1))

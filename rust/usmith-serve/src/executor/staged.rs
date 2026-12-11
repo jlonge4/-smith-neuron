@@ -106,7 +106,10 @@ pub struct Plan {
     pub paged_kv: Option<PagedKv>,
 }
 
+/// `phase:bucket`, optionally with a `@variant` suffix (e.g. `prefill:256@p1024`: same step, another
+/// prefix-buffer size; see [`pick`]).
 pub fn parse_key(k: &str) -> Result<(Phase, usize)> {
+    let k = k.split('@').next().unwrap_or(k);
     let (p, b) = k.split_once(':').context("program key must be phase:bucket")?;
     let phase = match p {
         "decode" => Phase::Decode,
@@ -123,7 +126,7 @@ pub fn parse_key(k: &str) -> Result<(Phase, usize)> {
 pub fn plans(
     programs: &HashMap<String, ProgramSpec>,
     neffs: &HashMap<String, String>,
-) -> Result<(Vec<Plan>, HashMap<(Phase, usize), usize>, HashMap<String, String>)> {
+) -> Result<(Vec<Plan>, HashMap<(Phase, usize), Vec<usize>>, HashMap<String, String>)> {
     let mut neffs = neffs.clone();
     let mut out = Vec::new();
     let mut by_name: HashMap<&str, usize> = HashMap::new();
@@ -163,15 +166,35 @@ pub fn plans(
             paged_kv: spec.paged_kv.clone(),
         });
     }
-    let mut index = HashMap::new();
+    let mut index: HashMap<(Phase, usize), Vec<usize>> = HashMap::new();
     for k in keys {
         let target = programs[k].same_as.as_deref().unwrap_or(k);
         let i = *by_name
             .get(target)
             .with_context(|| format!("program {k}: same_as {target} is not a program with calls"))?;
-        index.insert(parse_key(k)?, i);
+        index.entry(parse_key(k)?).or_default().push(i);
+    }
+    // variants of one step, smallest prefix buffer first
+    let prior = |i: &usize| out[*i].paged_kv.as_ref().map_or(0, |p| p.prior);
+    for v in index.values_mut() {
+        v.sort_by_key(prior);
+        v.dedup();
     }
     Ok((out, index, neffs))
+}
+
+/// The program to run among a step's variants (sorted by prefix buffer; `prior_of` gives a program's
+/// prefix buffer, 0 for none): the smallest buffer that holds the chunk's `start` positions already in
+/// the cache.
+pub fn pick(variants: &[usize], prior_of: impl Fn(usize) -> usize, start: i32) -> usize {
+    variants
+        .iter()
+        .copied()
+        .find(|&i| {
+            let p = prior_of(i);
+            p == 0 || p >= start.max(0) as usize
+        })
+        .unwrap_or(*variants.last().expect("no variants"))
 }
 
 /// What a NEFF tensor binds to.
@@ -293,7 +316,7 @@ mod tests {
         );
         let (plans, index, neffs) = plans(&p, &HashMap::new()).unwrap();
         assert_eq!(plans.len(), 1);
-        assert_eq!(index[&(Phase::Decode, 1)], 0);
+        assert_eq!(index[&(Phase::Decode, 1)], vec![0]);
         let c = &plans[0].calls[0];
         assert_eq!(neffs[&c.neff], "a.neff");
         assert_eq!(c.bind["output_0"], "next_tokens");
@@ -473,5 +496,46 @@ mod tests {
         assert_eq!(ints(get("prior_rows")), vec![8, 9, 10, 11, 12, 0, 0, 0]);
         assert_eq!(ints(get("last_row")), vec![1]);
         assert!(step_input_bytes(&named, 3, Some(&kv)).is_err()); // wrong row count
+    }
+
+    #[test]
+    fn prefix_buffer_variants_pick_the_smallest_that_fits() {
+        let neffs: HashMap<String, String> = [
+            ("a".to_string(), "a.neff".to_string()),
+            ("b".to_string(), "b.neff".to_string()),
+        ]
+        .into();
+        let progs: HashMap<String, ProgramSpec> = serde_json::from_str(
+            r#"{"prefill:256": {"calls": [{"neff": "a"}], "paged_kv": {"heads": 1, "page_size": 16, "prior": 3840}},
+                "prefill:256@p1024": {"calls": [{"neff": "b"}], "paged_kv": {"heads": 1, "page_size": 16, "prior": 1024}}}"#,
+        )
+        .unwrap();
+        let (plans, index, _) = super::plans(&progs, &neffs).unwrap();
+        let v = &index[&(Phase::Prefill, 256)];
+        assert_eq!(v.len(), 2);
+        assert_eq!(
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().map_or(0, |p| p.prior), 0)]
+                .paged_kv
+                .as_ref()
+                .unwrap()
+                .prior,
+            1024
+        );
+        assert_eq!(
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().map_or(0, |p| p.prior), 1024)]
+                .paged_kv
+                .as_ref()
+                .unwrap()
+                .prior,
+            1024
+        );
+        assert_eq!(
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().map_or(0, |p| p.prior), 1025)]
+                .paged_kv
+                .as_ref()
+                .unwrap()
+                .prior,
+            3840
+        );
     }
 }

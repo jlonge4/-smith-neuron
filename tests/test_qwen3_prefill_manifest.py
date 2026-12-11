@@ -29,6 +29,20 @@ def test_chunked_prefill_manifest():
     assert dev.add_prefill_tp4(_decode_manifest(), buckets=(256,))["prefill_back_pad"] is False
 
 
+def test_prior_variants_for_chunked_programs():
+    m = dev.add_prefill_tp4(_decode_manifest(), buckets=(256,), chunked=True)
+    m["programs"]["mixed:8"] = {"calls": [{"neff": "mixed_256", "ranks": 8, "bind": {}}],
+                                "paged_kv": {"heads": 1, "page_size": 16, "prior": dev.CTX_TP4 - 256, "chunk": 256}}
+    out = dev.add_prior_variants(m, (512, 1024, 1 << 20))
+    p = out["programs"]["prefill:256@p512"]
+    assert p["paged_kv"]["prior"] == 512 and out["neffs"][p["calls"][0]["neff"]] == "neff/prefill_256c_p512/kernel.neff"
+    q = out["programs"]["mixed:8@p1024"]
+    assert q["paged_kv"] == {"heads": 1, "page_size": 16, "prior": 1024, "chunk": 256}
+    assert out["neffs"][q["calls"][0]["neff"]] == "neff/mixed_256_p1024/kernel.neff"
+    assert "decode:1@p512" not in out["programs"] and not any(k.endswith(f"@p{1 << 20}") for k in out["programs"])
+    assert out["programs"]["prefill:256"]["paged_kv"]["prior"] == dev.CTX_TP4 - 256  # the full-context program stays
+
+
 def test_chunked_prefill_source():
     import pytest
     pytest.importorskip("nkilib")
