@@ -69,6 +69,27 @@ def forced_tokens(url, prompts_ids, ref):
     return outs
 
 
+def fp32_gaps(path, prompts_ids, ref, got, miss):
+    """HF fp32 logits at each forced miss: one forward per prompt over prompt + reference continuation."""
+    import torch
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(path, torch_dtype=torch.float32)
+    m.eval()
+    out = {}
+    for p, ids, r, g in zip(PROMPTS, prompts_ids, ref, got):
+        ks = [k for q, k in miss if q == p]
+        if not ks:
+            continue
+        with torch.no_grad():
+            lg = m(torch.tensor([ids + r])).logits[0]
+        for k in ks:
+            row = lg[len(ids) + k - 1]
+            top2 = torch.topk(row, 2).values
+            out[(p, k)] = (f": fp32 logit ref token {row[r[k]]:.3f}, engine token {row[g[k]]:.3f} "
+                           f"(gap {row[r[k]] - row[g[k]]:.3f}); fp32 top-1/top-2 gap {top2[0] - top2[1]:.3f}")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--campaign", required=True)
@@ -78,6 +99,9 @@ def main():
     ap.add_argument("--ref-cache", help="JSON file for the reference tokens: read if present, else written")
     ap.add_argument("--model-path", help="HF snapshot (default: campaign.yaml model_path)")
     ap.add_argument("--forced", action="store_true", help="teacher-forced per-position agreement (see above)")
+    ap.add_argument("--fp32-gaps", action="store_true",
+                    help="with --forced: at each miss, print the HF fp32 logits of the reference and engine tokens "
+                         "(needs torch + transformers), so a near-tie is measured, not assumed")
     a = ap.parse_args()
     camp = load(a.campaign)
     path = a.model_path or camp.cfg["model_path"]
@@ -98,8 +122,9 @@ def main():
         got = forced_tokens(a.url, ids, ref)
         miss = [(p, k) for p, r, g in zip(PROMPTS, ref, got) for k, (x, y) in enumerate(zip(r, g)) if x != y]
         agree = 1 - len(miss) / sum(len(r) for r in ref)
+        gaps = fp32_gaps(path, ids, ref, got, miss) if a.fp32_gaps else {}
         for p, k in miss:
-            print(f"{p[:40]!r}: position {k} differs")
+            print(f"{p[:40]!r}: position {k} differs{gaps.get((p, k), '')}")
         print(f"teacher-forced top-1 agreement {agree:.4f} ({len(miss)} of {sum(len(r) for r in ref)} positions differ)")
         sys.exit(0 if agree >= a.min_top1 else 1)
     got = engine_tokens(a.url, ids, a.tokens)
