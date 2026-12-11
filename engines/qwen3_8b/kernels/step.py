@@ -302,6 +302,7 @@ def _tp_all_reduce(x_local, replica_group, name):
     return out
 
 
+SKIP_HP = os.environ.get("USMITH_SKIP_HP", "0") == "1"  # no private copy of h when h is already private
 RESID_SBUF = AR_SBUF and os.environ.get("USMITH_RESID_SBUF", "0") == "1"  # MLP residual add reads the SBUF sum
 
 
@@ -321,8 +322,9 @@ def _tp_all_reduce_sbuf(x_local, replica_group, name, keep_sbuf=False):
 
 def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
                       ln1, wqkv, q_norm, k_norm, wo, ln2, w_gate, w_up, w_down,
-                      k_cache, v_cache, replica_group):
-    """TP4 decoder layer for the all-layers mega kernel.
+                      k_cache, v_cache, replica_group, h_private=False):
+    """TP4 decoder layer for the all-layers mega kernel. h_private: h is already private HBM (the caller says so;
+    layers >= 1 always are), so with USMITH_SKIP_HP=1 the private copy is skipped.
 
     Weight layout per rank (see device.py shard_weights):
       wqkv  [H, (HQ_PER_RANK + 2*HKV_PER_RANK)*D] = [4096, 1536]
@@ -346,8 +348,11 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
     none = GA.QuantizationType.NONE
     reset_trace_state()
     set_dma_name_scope(f"L{i}_")
-    hp = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"hp_L{i}")  # private copy (see above)
-    nl.store(hp, value=nl.load(h.reshape((B, H))))
+    if SKIP_HP and (h_private or i > 0):
+        hp = h.reshape((B, H))
+    else:
+        hp = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"hp_L{i}")  # private copy (see above)
+        nl.store(hp, value=nl.load(h.reshape((B, H))))
     sbm, mlp_sbm = _layer_sbms()
     sbm.set_name_prefix(f"attn{i}_")
     with _private_shared_hbm():
