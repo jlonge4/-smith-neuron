@@ -303,3 +303,23 @@ Questions for the human:
 
 v6 (T027): SBUF residual add and no private copy of h (issue #2 item 2): decode 9.21 -> 8.87 ms, primary metric
 median 107.98 -> 112.40 tok/s p90. Issue #1 (TP4 wrong tokens) is outdated: fixed by private HBM intermediates.
+
+## 2026-12-11 Continuous batching (branch chunked-prefill, TP8 LNC1, T028)
+
+One manifest (`device` build at USMITH_DECODE_B=8, USMITH_KV_SEQS=8, 4096 context) with four programs on
+shared KV caches: decode:1 (the v6 fused step), decode:8, prefill:256 (chunked: attention over the cached
+prefix, back-padded) and mixed:8 (one 256-row chunk plus 8 decode rows per step, shared all-reduce + MLP,
+`kernels/mixed_tp.py`). The engine runs a mixed step whenever a prompt waits, requests decode and a slot is
+free; finished prompts join the decode rows on the next step.
+
+c=8, ISL 1024 / OSL 512, 300 s, one run: TTFT p90 0.512 -> 0.184 s, interactivity p90 56.0 -> 75.7 tok/s,
+output 445.5 -> 592.0 tok/s (vs T021). Step p50: decode B=8 11.8 ms, mixed 36.7 ms, chunk alone 31.3 ms.
+Checks: 1-layer device vs NumPy for chunked prefill and the mixed step (all ranks); recall 1008..3492 alone
+and 4 at once; forced 0.9883 (3 of 256). Batched vs alone differs on 2-3 of 8 prompts, at bf16 near-ties
+only (fp32 top-1/top-2 gaps 0.008-0.097).
+
+Next:
+1. Median of 3 at c=8; c=1 on this manifest (should stay at the v6 112.4 tok/s path: prefill:256 + decode:1).
+2. Prefix-length buckets for the chunk attention (the fixed 3840-position prior is ~8 ms of each chunk).
+3. 8192 context (ISL 5k / OSL 1k), then 512 / 1024 chunk buckets picked per step.
+4. Mixed v2: one qkv / o_proj over all rows (attention_tkg directly for the decode rows).
