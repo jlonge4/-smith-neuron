@@ -575,7 +575,7 @@ impl Engine {
         let host = (t1 - t0) + t2.elapsed();
         let rec = StepRecord {
             kind: "mixed",
-            bucket: bmax,
+            bucket: rows, // chunk + decode rows (pad_fraction counts both)
             real: batch.len() + n,
             t_host_us: host.as_secs_f64() * 1e6,
             t_exec_us: (t2 - t1).as_secs_f64() * 1e6,
