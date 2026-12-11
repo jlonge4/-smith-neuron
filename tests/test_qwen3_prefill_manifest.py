@@ -43,6 +43,19 @@ def test_prior_variants_for_chunked_programs():
     assert out["programs"]["prefill:256"]["paged_kv"]["prior"] == dev.CTX_TP4 - 256  # the full-context program stays
 
 
+def test_decode_ctx_variants():
+    m = {"programs": {"decode:8": {"calls": [{"neff": "step_tp", "ranks": 8, "bind": {}}],
+                                   "paged_kv": {"heads": 1, "page_size": 16}},
+                      "prefill:1": {"same_as": "decode:1"}},
+         "neffs": {"step_tp": "neff/step_tp/kernel.neff"}}
+    half = dev.CTX_TP4 // 2
+    out = dev.add_decode_ctx_variants(m, (half, dev.CTX_TP4, 100))
+    p = out["programs"][f"decode:8@c{half}"]
+    assert p["paged_kv"] == {"heads": 1, "page_size": 16, "ctx": half}
+    assert out["neffs"][p["calls"][0]["neff"]] == f"neff/step_tp_c{half}/kernel.neff"
+    assert sorted(out["programs"]) == ["decode:8", f"decode:8@c{half}", "prefill:1"]
+
+
 def test_chunked_prefill_source():
     import pytest
     pytest.importorskip("nkilib")

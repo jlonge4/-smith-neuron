@@ -588,12 +588,22 @@ impl Executor for NrtExecutor {
             .index
             .get(&(phase, bucket))
             .with_context(|| format!("no program {}:{bucket}", phase.as_str()))?;
-        // chunked programs come in prefix-buffer sizes: run the smallest that holds the chunk's start
+        // variants: chunked programs by prefix buffer, decode programs by context; run the smallest that fits
         let i = if variants.len() == 1 {
             variants[0]
         } else {
-            let prior_of = |i: usize| self.programs[i].paged_kv.as_ref().map_or(0, |p| p.prior);
-            staged::pick(variants, prior_of, inputs.positions[0])
+            let fits = |i: usize| {
+                self.programs[i].paged_kv.as_ref().is_none_or(|kv| {
+                    let dec = &inputs.positions[kv.chunk.min(inputs.positions.len())..];
+                    let start = if kv.chunk > 0 || phase == Phase::Prefill {
+                        inputs.positions[0]
+                    } else {
+                        0
+                    };
+                    kv.fits(start, dec.iter().copied().max().unwrap_or(0))
+                })
+            };
+            staged::pick(variants, fits)
         };
         let p = &self.programs[i];
         let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;

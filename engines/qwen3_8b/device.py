@@ -64,6 +64,11 @@ MAX_PAGES_TP4 = CTX_TP4 // PAGE_TP4
 KV_SEQS_TP4 = int(os.environ.get("USMITH_KV_SEQS", str(max(2, B))))
 NUM_PAGES_TP4 = KV_SEQS_TP4 * MAX_PAGES_TP4 + 1
 MAX_POS_TP4 = CTX_TP4
+# Decode NEFFs walk DECODE_PAGES_TP4 pages of each row's block table: a shorter-context variant
+# (USMITH_DECODE_CTX < context) reads less KV per step and shares the same caches (see add_decode_ctx_variants).
+DECODE_CTX_TP4 = int(os.environ.get("USMITH_DECODE_CTX", str(CTX_TP4)))
+assert DECODE_CTX_TP4 % PAGE_TP4 == 0 and DECODE_CTX_TP4 <= CTX_TP4, "USMITH_DECODE_CTX: page multiple <= context"
+DECODE_PAGES_TP4 = DECODE_CTX_TP4 // PAGE_TP4
 
 
 def bf16():
@@ -263,6 +268,30 @@ def add_decode_step_tp(manifest: dict, out, b: int, neff_rel: str) -> dict:
     return m
 
 
+def add_decode_ctx_variants(manifest: dict, ctxs, neff_dir_fmt="{dir}_c{ctx}") -> dict:
+    """For each decode:<b> program, add `decode:<b>@c<ctx>` running a NEFF compiled with USMITH_DECODE_CTX=ctx
+    (in the directory `neff_dir_fmt`, e.g. neff/step_tp_c2048/kernel.neff). It walks only the first ctx / page
+    block-table pages of each row, so it reads ctx / context of the KV; the executor runs the smallest
+    variant whose context exceeds every row's position (staged::PagedKv::fits)."""
+    m = dict(manifest)
+    progs, neffs = dict(m["programs"]), dict(m["neffs"])
+    for key, prog in m["programs"].items():
+        if not key.startswith("decode:") or "@" in key or "calls" not in prog:
+            continue
+        for ctx in ctxs:
+            if ctx >= CTX_TP4 or ctx % PAGE_TP4:
+                continue
+            calls = []
+            for c in prog["calls"]:
+                nk = f"{c['neff']}_c{ctx}"
+                path = Path(neffs[c["neff"]])
+                neffs[nk] = str(Path(neff_dir_fmt.format(dir=path.parent, ctx=ctx)) / path.name)
+                calls.append({**c, "neff": nk})
+            progs[f"{key}@c{ctx}"] = {**prog, "calls": calls, "paged_kv": {**prog["paged_kv"], "ctx": ctx}}
+    m["programs"], m["neffs"] = progs, neffs
+    return m
+
+
 def example_args_tp4():
     """Zero arrays for the TP4 layers kernel (per-rank shapes), for compiling."""
     bt, z = bf16(), np.zeros
@@ -272,7 +301,7 @@ def example_args_tp4():
         z((B, 1), np.float32),                                      # pos_ids
         z((D // 2, B), bt),                                         # cos
         z((D // 2, B), bt),                                         # sin
-        z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables (per-rank, 2 KV heads)
+        z((B, HKV_PER_RANK, DECODE_PAGES_TP4), np.int32),           # block_tables (per-rank, 2 KV heads)
         z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
         z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows (2 KV heads per rank)
         # stacked layer weights (per-rank shapes):
@@ -298,7 +327,7 @@ def example_args_tp4_1L():
         z((B, 1), np.float32),                                      # pos_ids
         z((D // 2, B), bt),                                         # cos
         z((D // 2, B), bt),                                         # sin
-        z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables
+        z((B, HKV_PER_RANK, DECODE_PAGES_TP4), np.int32),           # block_tables
         z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
         z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows
         # single-layer weights (shape (1, ...) so ln1[0] etc. work):

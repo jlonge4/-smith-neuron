@@ -69,6 +69,19 @@ pub struct PagedKv {
     /// Mixed programs: rows of the prefill chunk (the step has chunk + bucket rows); 0 = not mixed.
     #[serde(default)]
     pub chunk: usize,
+    /// Decode rows attend over `ctx / page_size` block-table pages (a shorter-context variant reads less
+    /// KV per step); 0 = every page of the layout.
+    #[serde(default)]
+    pub ctx: usize,
+}
+
+impl PagedKv {
+    /// Whether this program can run a step whose chunk starts at `start` (cached prefix) and whose
+    /// decode rows sit at positions up to `max_decode_pos`.
+    pub fn fits(&self, start: i32, max_decode_pos: i32) -> bool {
+        (self.prior == 0 || self.prior >= start.max(0) as usize)
+            && (self.ctx == 0 || self.ctx > max_decode_pos.max(0) as usize)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -174,26 +187,28 @@ pub fn plans(
             .with_context(|| format!("program {k}: same_as {target} is not a program with calls"))?;
         index.entry(parse_key(k)?).or_default().push(i);
     }
-    // variants of one step, smallest prefix buffer first
-    let prior = |i: &usize| out[*i].paged_kv.as_ref().map_or(0, |p| p.prior);
+    // variants of one step, smallest prefix buffer and decode context first (0 = full, so last)
+    let full = |x: usize| if x == 0 { usize::MAX } else { x };
+    let key = |i: &usize| {
+        out[*i]
+            .paged_kv
+            .as_ref()
+            .map_or((0, 0), |p| (full(p.prior), full(p.ctx)))
+    };
     for v in index.values_mut() {
-        v.sort_by_key(prior);
+        v.sort_by_key(key);
         v.dedup();
     }
     Ok((out, index, neffs))
 }
 
-/// The program to run among a step's variants (sorted by prefix buffer; `prior_of` gives a program's
-/// prefix buffer, 0 for none): the smallest buffer that holds the chunk's `start` positions already in
-/// the cache.
-pub fn pick(variants: &[usize], prior_of: impl Fn(usize) -> usize, start: i32) -> usize {
+/// The program to run among a step's variants (sorted smallest first, see `plans`): the first that
+/// `fits` the step, else the last (the full-size program).
+pub fn pick(variants: &[usize], fits: impl Fn(usize) -> bool) -> usize {
     variants
         .iter()
         .copied()
-        .find(|&i| {
-            let p = prior_of(i);
-            p == 0 || p >= start.max(0) as usize
-        })
+        .find(|&i| fits(i))
         .unwrap_or(*variants.last().expect("no variants"))
 }
 
@@ -246,14 +261,23 @@ pub fn step_input_bytes(
     }
     let mpp = table.len() / seqs;
     let (h, ps) = (kv.heads as i32, kv.page_size as i32);
+    // a shorter-context decode variant walks only the first ctx / page_size pages of each row's table
+    let width = if kv.ctx > 0 && seqs == bucket {
+        if kv.ctx % kv.page_size != 0 || kv.ctx / kv.page_size > mpp {
+            bail!("paged_kv: ctx {} is not a page multiple within {mpp} pages", kv.ctx);
+        }
+        kv.ctx / kv.page_size
+    } else {
+        mpp
+    };
     out.push((
         "positions_f32",
         pos.iter().flat_map(|&p| (p as f32).to_le_bytes()).collect(),
     ));
-    let mut hm = Vec::with_capacity(seqs * kv.heads * mpp);
+    let mut hm = Vec::with_capacity(seqs * kv.heads * width);
     for b in 0..seqs {
         for g in 0..h {
-            hm.extend(table[b * mpp..(b + 1) * mpp].iter().map(|&p| p * h + g));
+            hm.extend(table[b * mpp..b * mpp + width].iter().map(|&p| p * h + g));
         }
     }
     out.push(("block_tables_hm", i32_bytes(&hm)));
@@ -343,6 +367,7 @@ mod tests {
                 page_size: 32,
                 prior: 0,
                 chunk: 0,
+                ctx: 0,
             })
         );
         let bad = progs(r#"{"decode:1": {"calls": [{"neff": "nope"}]}}"#);
@@ -391,6 +416,7 @@ mod tests {
             page_size: 32,
             prior: 0,
             chunk: 0,
+            ctx: 0,
         };
         let out = step_input_bytes(&named, 1, Some(&kv)).unwrap();
         let get = |n: &str| out.iter().find(|(k, _)| *k == n).unwrap().1.clone();
@@ -411,6 +437,7 @@ mod tests {
             page_size: 4,
             prior: 0,
             chunk: 0,
+            ctx: 0,
         };
         let (pos, slots, table) = (vec![0, 1, 2, 3, 4, 5], vec![8, 9, 10, 11, 12, 13], vec![2, 3, 0]);
         let named: Vec<(&'static str, &[i32])> = vec![("positions", &pos), ("slots", &slots), ("block_table", &table)];
@@ -437,6 +464,7 @@ mod tests {
             page_size: 4,
             prior: 8,
             chunk: 0,
+            ctx: 0,
         };
         let (pos, slots, table, lens) = (vec![5, 6, 7, 7], vec![13, 14, 0, 0], vec![2, 3, 5], vec![7]);
         let named: Vec<(&'static str, &[i32])> = vec![
@@ -471,6 +499,7 @@ mod tests {
             page_size: 4,
             prior: 8,
             chunk: 4,
+            ctx: 0,
         };
         let pos = vec![5, 6, 7, 7, 3, 0];
         let slots = vec![13, 14, 0, 0, 27, 0];
@@ -514,7 +543,7 @@ mod tests {
         let v = &index[&(Phase::Prefill, 256)];
         assert_eq!(v.len(), 2);
         assert_eq!(
-            plans[pick(v, |i| plans[i].paged_kv.as_ref().map_or(0, |p| p.prior), 0)]
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().unwrap().fits(0, 0))]
                 .paged_kv
                 .as_ref()
                 .unwrap()
@@ -522,7 +551,7 @@ mod tests {
             1024
         );
         assert_eq!(
-            plans[pick(v, |i| plans[i].paged_kv.as_ref().map_or(0, |p| p.prior), 1024)]
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().unwrap().fits(1024, 0))]
                 .paged_kv
                 .as_ref()
                 .unwrap()
@@ -530,12 +559,48 @@ mod tests {
             1024
         );
         assert_eq!(
-            plans[pick(v, |i| plans[i].paged_kv.as_ref().map_or(0, |p| p.prior), 1025)]
+            plans[pick(v, |i| plans[i].paged_kv.as_ref().unwrap().fits(1025, 0))]
                 .paged_kv
                 .as_ref()
                 .unwrap()
                 .prior,
             3840
         );
+    }
+
+    #[test]
+    fn decode_context_variants_walk_fewer_pages_and_pick_by_longest_row() {
+        let neffs: HashMap<String, String> = [
+            ("a".to_string(), "a.neff".to_string()),
+            ("b".to_string(), "b.neff".to_string()),
+        ]
+        .into();
+        let progs: HashMap<String, ProgramSpec> = serde_json::from_str(
+            r#"{"decode:2": {"calls": [{"neff": "a"}], "paged_kv": {"heads": 1, "page_size": 16}},
+                "decode:2@c32": {"calls": [{"neff": "b"}], "paged_kv": {"heads": 1, "page_size": 16, "ctx": 32}}}"#,
+        )
+        .unwrap();
+        let (plans, index, _) = super::plans(&progs, &neffs).unwrap();
+        let v = &index[&(Phase::Decode, 2)];
+        let plans = &plans;
+        let ctx = |i: usize| plans[i].paged_kv.as_ref().unwrap().ctx;
+        let fits = |m: i32| move |i: usize| plans[i].paged_kv.as_ref().unwrap().fits(0, m);
+        assert_eq!(ctx(pick(v, fits(31))), 32);
+        assert_eq!(ctx(pick(v, fits(32))), 0); // position 32 needs a third page
+        // 4 pages per row in the layout; the c32 variant gets the first 2 of each row
+        let kv = plans[pick(v, fits(5))].paged_kv.clone().unwrap();
+        let tables = [3, 4, 0, 0, 5, 6, 0, 0];
+        let named = [
+            ("positions", &[5, 20][..]),
+            ("slots", &[3 * 16 + 5, 6 * 16 + 4][..]),
+            ("block_tables", &tables[..]),
+        ];
+        let bytes = step_input_bytes(&named, 2, Some(&kv)).unwrap();
+        let hm = &bytes.iter().find(|(n, _)| *n == "block_tables_hm").unwrap().1;
+        let ints: Vec<i32> = hm
+            .chunks(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(ints, vec![3, 4, 5, 6]);
     }
 }
