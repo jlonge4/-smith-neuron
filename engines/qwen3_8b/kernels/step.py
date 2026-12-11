@@ -302,8 +302,8 @@ def _tp_all_reduce(x_local, replica_group, name):
     return out
 
 
-SKIP_HP = os.environ.get("USMITH_SKIP_HP", "0") == "1"  # no private copy of h when h is already private
-RESID_SBUF = AR_SBUF and os.environ.get("USMITH_RESID_SBUF", "0") == "1"  # MLP residual add reads the SBUF sum
+SKIP_HP = os.environ.get("USMITH_SKIP_HP", "1") == "1"  # no private copy of h when h is already private (0: always copy)
+RESID_SBUF = AR_SBUF and os.environ.get("USMITH_RESID_SBUF", "1") == "1"  # MLP residual add reads the SBUF sum (0: via HBM)
 
 
 def _tp_all_reduce_sbuf(x_local, replica_group, name, keep_sbuf=False):
