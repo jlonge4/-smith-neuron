@@ -157,3 +157,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: wqkv and wo load at 203 and 211 GB/s vs 268 to 320 GB/s for the MLP weights
 - lesson: 1-layer device time 273.5 to 289.9 us vs 285.6 base, inside the +-7 us profile noise; on the full step NEFF QKV static 9228/9233 us, merge heads 9254/9356, WOUT sync 9335/9408, all three 9239/9333, against base 9263 to 9380 in the same runs. QKV_P2 does not compile on trn2 (dma_copy priority needs NeuronCore-v4). No knob moves the step beyond run-to-run spread. Phase split of the layer: all-reduce 1 takes 28 to 41 us on every rank (12 us for all-reduce 2) because w_gate prefetch shares the DMA queues with it.
 - evidence: `sweep.sh and sw36.sh on cores 0-7; l1_check rel 0.0054 for every compiled config`
+
+## T027 [kernel] TP8 layer glue (issue #2 item 2): MLP residual add reads the all-reduce sum from SBUF; skip the private copy of h when it is already private -- **kept**
+- when: 2026-12-11T01:42:11+00:00, commit `225193a`
+- decode step ms (TP8, server p50, ISL 1024): 9.21 -> 8.87 (-3.7%)
+- entitlement: two 8 KB HBM round trips per layer on the critical path (store+reload of the sum, copy of h), 36 layers
+- lesson: Step NEFF 9257/9273 -> 9137/9134 us with the SBUF residual, then 8945/8956 us with the hp skip (2 x 30 runs each). Gates unchanged (forced 0.9922, free 3/4); recall at 1008/2007/3006/3492. Primary metric median of 3: 107.98 -> 112.40 tok/s p90 interactivity.
+- evidence: `bench/tp8_v6_lnc1_ctx4096_isl1024_osl512_r{1,2,3}.jsonl: 109.99, 112.40, 112.45`, `bench/tp8_v6_lnc1_ctx4096_isl1024_stats.json: decode exec p50 8869 us over 102468 steps`

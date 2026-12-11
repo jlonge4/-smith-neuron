@@ -43,6 +43,7 @@ device; activations pass between NEFFs in shared device buffers.
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
 | v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
+| v6 TP8 LNC1, v5 + SBUF residual add + no hp copy, ISL 1024 / OSL 512 | 225193a | 8869 | 2981 (`usmith entitle --tp 8`) | 112.40 (median of 3: 109.99, 112.40, 112.45) | 0.065 (ISL 1024) |
 | v5 TP8 LNC1, one NEFF per step + SBUF all-reduce, 4096-token context, ISL 3500 / OSL 512 | b4cf6de | 9188 | 2981 (`usmith entitle --tp 8`) | 107.22 (1 run, 61 requests) | 0.215 (ISL 3500) |
 | v4 TP8 LNC1, one NEFF per step (step_tp), 4096-token context, ISL 3500 / OSL 512 | c67a6bb | 9432 | 2981 (`usmith entitle --tp 8`) | 105.69 (1 run, 60 requests) | 0.215 (ISL 3500) |
 | v3 TP8 LNC1, vocab-sharded head (head_tp), 4096-token context, ISL 3500 / OSL 512 | d072d1e | 10296 | 2981 (`usmith entitle --tp 8`) | 96.17 (1 run, 55 requests) | 0.215 (ISL 3500; prefill step 214.0 ms at C=3584) |
@@ -299,3 +300,6 @@ Questions for the human:
   use a bf16 reference?
 * GOAL's budget is 4 NeuronCores; TP8 at LNC1 uses 8 physical cores, the same hardware as TP4 at LNC2.
   Count TP8 LNC1 as within budget?
+
+v6 (T027): SBUF residual add and no private copy of h (issue #2 item 2): decode 9.21 -> 8.87 ms, primary metric
+median 107.98 -> 112.40 tok/s p90. Issue #1 (TP4 wrong tokens) is outdated: fixed by private HBM intermediates.
