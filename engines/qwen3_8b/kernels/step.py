@@ -302,12 +302,18 @@ def _tp_all_reduce(x_local, replica_group, name):
     return out
 
 
-def _tp_all_reduce_sbuf(x_local, replica_group, name):
-    """Same sum with the collective on SBUF: load [B, H] once, reduce in SBUF, store once to private HBM."""
+RESID_SBUF = AR_SBUF and os.environ.get("USMITH_RESID_SBUF", "0") == "1"  # MLP residual add reads the SBUF sum
+
+
+def _tp_all_reduce_sbuf(x_local, replica_group, name, keep_sbuf=False):
+    """Same sum with the collective on SBUF: load [B, H] once, reduce in SBUF, store once to private HBM
+    (or, with keep_sbuf, return the SBUF tile for the caller to consume)."""
     src = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.sbuf, name=f"{name}_sb_in")
     nisa.dma_copy(dst=src, src=x_local)
     dst = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.sbuf, name=f"{name}_sb_out")
     ncc.all_reduce(srcs=[src], dsts=[dst], replica_group=replica_group, op=nl.add)
+    if keep_sbuf:
+        return dst
     out = nl.ndarray((B, H), dtype=x_local.dtype, buffer=nl.hbm, name=name)
     nisa.dma_copy(dst=out, src=dst)
     return out
@@ -374,7 +380,8 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
             normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm,
         )
     if AR_SBUF:
-        mo_total = _tp_all_reduce(mo.reshape((B, H)), replica_group, f"mo_L{i}")
+        mo_total = (_tp_all_reduce_sbuf(mo.reshape((B, H)), replica_group, f"mo_L{i}", keep_sbuf=True) if RESID_SBUF
+                    else _tp_all_reduce(mo.reshape((B, H)), replica_group, f"mo_L{i}"))
     else:
         mo_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"mo_priv_L{i}")
         nl.store(mo_priv, value=nl.load(mo.reshape((B, H))))
@@ -382,7 +389,7 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
 
     # MLP residual: hn = h1 + mo_total.
     hn = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"h_L{i}")
-    nl.store(hn, value=nl.add(nl.load(h1.reshape((B, H))), nl.load(mo_total)))
+    nl.store(hn, value=nl.add(nl.load(h1.reshape((B, H))), mo_total if RESID_SBUF else nl.load(mo_total)))
     return hn
 
 
