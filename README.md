@@ -31,17 +31,16 @@ Config: TP8 at LNC1 (all 8 physical cores of a trn2.3xlarge), the whole decode s
 context, with a second decode NEFF that reads only the first 2048 positions of the KV cache while every row fits. At c=8, prefill runs in 256-token chunks inside the same step as the running decodes, and new
 requests join as slots free; a lone prompt of up to 1024 tokens prefills in one step. Every run is a ~300 s `usmith bench` run (`campaigns/qwen3-8b-latency/bench/`).
 
-Measured with vLLM's own client (`vllm bench serve`, random 1024 in / 256 out, 2 runs each, build before the
-1024-token bucket): median TPOT 8.90 ms and median TTFT 108 ms at c=1, 13.8 ms and 151 ms at c=8
-(`bench/vllmbench/tp8_pv_*`). vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) median TPOT on one
-H200 at the same lengths (stock vLLM nightly, bf16).
+Measured with vLLM's own client (`vllm bench serve`, random 1024 in / 256 out, 2 runs each): median TPOT
+8.68 ms and median TTFT 69 ms at c=1, 12.3 ms and 150 ms at c=8, 605 tok/s (`bench/vllmbench/tp8_dc_*`).
+vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) median TPOT on one H200 at the same lengths (stock
+vLLM nightly, bf16).
 
 For reference, vllm-neuron 0.24 (TP4, LNC2, 8 physical cores, older SDK) at 3500 / 512, c=1: 70.9 ms per
 output token p50, TTFT p50 242 ms.
 
-Decode step floor at TP8, B=1: about 5.3 ms from 1.92 GB of weights per core at the chip's 2.9 TB/s HBM spec
-(the earlier 2.98 ms used a one-core bandwidth that all 8 cores cannot reach at once; an all-core measurement is
-pending). Measured: 8.67 ms server step p50. History of every change and
+Decode step floor at TP8, B=1: 6.18 ms (`usmith entitle`; 1.92 GB of weights per core at 311 GB/s, the
+bandwidth measured with all 8 cores copying at once). Measured: 8.67 ms server step p50. History of every change and
 its numbers: `campaigns/qwen3-8b-latency/CHANGELOG.md`.
 
 ## How a decode step runs on device

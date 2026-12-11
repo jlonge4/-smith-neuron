@@ -133,7 +133,7 @@ Open on the base: TP4 decode numerics (77% relative error per layer in simulatio
 compile (duplicate DMA names with mainline attention_block_tkg).
 
 ## Open directions (TP1 attribution, before the plan above)
-Gap at TP1/B=1: 42.2 ms measured vs 23.8 ms floor (`usmith entitle --hardware trn2-lnc1 --tp 1`).
+Gap at TP1/B=1: 42.2 ms measured vs a 23.8 ms bound at the one-core 648 GB/s roof (`usmith entitle --hardware trn2-lnc1 --tp 1`).
 1. MLP: about 322 us/layer over its floor (1.69x), about 11.6 ms/step. Two nkilib-argument
    directions dropped (T011, T012); a from-scratch TP4 MLP was dropped (T014). Next: profile nkilib's
    MLP at the TP4 shard (445 us vs 116 us floor) and remove its losses in a vendored copy.
@@ -203,7 +203,7 @@ of a pair overwrote each other. Fix: trace those calls with `shared_hbm` mapped 
 (methodology/LOOP.md "Prove small, tune, then scale").
 
 Measured on trn2.3xlarge, TP4 at LNC1 (cores 0-3), 36-layer single NEFF: greedy tokens coherent and
-identical over 4 repeats; decode step exec p50 18.3 ms, against 42.2 ms at TP1 and a 5.93 ms floor. Prefill still runs
+identical over 4 repeats; decode step exec p50 18.3 ms, against 42.2 ms at TP1 and a 5.93 ms bound at the old one-core roof. Prefill still runs
 one token per step through the decode NEFF. Benchmark JSON not captured yet.
 
 ## 2026-12-10 TP4 prefill works (merged into rust-serving-engine)
@@ -240,7 +240,7 @@ and attribute it against entitlement first.
 ## 2026-12-10 TP8 at LNC1 (USMITH_TP=8, all 8 cores)
 
 TP8 decode and prefill layers match NumPy on every rank (Correctness checks above). 36-layer decode
-13.8 ms against a 2.98 ms floor; TP4 decode is 18.8 ms. Prefill at C=3584: 214.7 ms server step p50 (TP4 366.6 ms).
+13.8 ms against a 2.98 ms bound at the old one-core roof; TP4 decode is 18.8 ms. Prefill at C=3584: 214.7 ms server step p50 (TP4 366.6 ms).
 `usmith bench` ISL 3500 / OSL 512, 1 run: interactivity p90 71.87 tok/s, TTFT p90 0.216 s
 (`bench/tp8_lnc1_isl3500_osl512.jsonl`). vllm-neuron 0.24 reference: TPOT 70.9 ms, TTFT 242 ms (TP4 LNC2,
 8 physical cores). Only the 3584 prefill bucket is compiled at TP8, so shorter prompts pad to 3584.
@@ -375,9 +375,35 @@ New box (same image), rebuilt from the recipe above.
   ">= 99% over 2,048 positions"; the old 256-position run (0.9883) could not resolve 99%. The free-running
   64-token exact match still fails on "Trainium is" (token 5), as on main.
 * T034 dropped for now: USMITH_NRTA=1 deadlocks in the 8-rank collective bootstrap on the first request.
-* Floor correction: the 2.98 ms decode floor used roofs.json's 648 GB/s, measured on one core with its HBM
+* Roof correction: the 2.98 ms decode bound used roofs.json's 648 GB/s, measured on one core with its HBM
   neighbor idle. Eight cores at that rate would need 5.2 TB/s; the chip spec is 2.9 TB/s (about 362 GB/s per core),
-  so the B=1 floor is about 5.3 ms plus collectives. Stream probe (load + sum, 512 MiB per core): 224 GB/s on 1
+  so the B=1 bound is at least 5.3 ms at spec (measured below: 6.18 ms) plus collectives. Stream probe (load + sum, 512 MiB per core): 224 GB/s on 1
   core, 213 GB/s per core with all 8 at once (1.70 TB/s total), limited by the kernel, not HBM. An 8-core copy
   probe is needed to replace roofs.json.
 * Reference caches persist in /home/jlongen/usmith-cache (ref64.json, ref512hf.json).
+* 8-core copy probe (512 MiB HBM->HBM per core): 1 core 1.724 ms (622 GB/s read + write), 2 cores of a pair
+  3.358 ms (320 GB/s each), 4 cores 3.367 ms, 8 cores 3.447 ms (311 GB/s each, 2.49 TB/s for the chip). A core's
+  bandwidth halves when its HBM pair neighbor is busy. roofs.json now holds 311 GB/s. Decode floor at TP8, B=1,
+  kv 1536: 6.18 ms (`usmith entitle ... --tp 8`); at B=8 with the KV of 8 rows at about 1280 positions it is about
+  6.8 ms. vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) median TPOT on one H200; both are below these
+  floors, so at bf16 weights and one token per step this chip cannot reach them. Fewer bytes per token is the
+  only way under: several tokens per weight read (speculative decoding with greedy verification), or smaller
+  weights (a GOAL question).
+* Parity, `vllm bench serve` 1024/256, T033 build, 2 runs each: c=1 median TPOT 8.68 / 8.67 ms, median TTFT
+  69.4 / 68.0 ms, 108.4 / 108.7 tok/s; c=8 median TPOT 12.34 / 12.35 ms, median ITL 10.25 / 10.26 ms, median
+  TTFT 149.5 / 149.5 ms (p90 220 / 180), 604 / 605 tok/s.
+
+## Paused 2026-12-11 18:25 UTC until next week (box stopped)
+
+Branch `chunked-prefill`. Not merged to main yet: GOAL's fresh-subagent review has not run.
+On a new box: copy /home/jlongen/usmith-cache/{rb.sh,recall.py,batch_check.py,vb_main.py,bounds.py,cc36.py} to
+/ustore/ssd/jlongen and run rb.sh (about 25 min of compiles), then copy ref64.json and ref512hf.json from the
+same folder so the gates skip the reference build. The vllm bench venv needs `transformers<4.57` with vllm 0.11.0.
+Next, in order:
+1. Fresh-subagent review of chunked-prefill, `usmith gates` on the box, then merge to main if both pass.
+2. The floors say bf16 at one token per step cannot reach the H200 numbers on this chip (6.18 ms floor at c=1
+   vs 6.01 ms). Decide with the human between speculative decoding (greedy-verified, several tokens per weight
+   read) and smaller weights (a GOAL question) before more single-step work.
+3. Remaining single-step gaps (c=1 8.67 ms vs 6.18 ms floor): NRTA with a threaded first execution (T034), the
+   all-reduce / w_gate prefetch overlap (issue #2 item 4, 73 all-reduces at about 1.2 to 1.35 ms per step), and
+   the slow B=8 1536-context variant (12.35 vs 10.95 ms at 2048).
