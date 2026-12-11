@@ -25,7 +25,7 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 |---|---|---|---|---|
 | 1024 / 512, c=1 | 8.87 ms (112 tok/s) | 0.065 s | 112 | 3 |
 | 1024 / 512, c=8, continuous batching | 13.2 ms (75.8 tok/s per user) | 0.184 s | 591 | 2 |
-| 3500 / 512, c=1 | 9.19 ms (108 tok/s) | 0.215 s (p50) | 108 | 1 |
+| 3500 / 512, c=1 | 9.19 ms (108 tok/s) | 0.215 s | 108 | 1 |
 
 Config: TP8 at LNC1 (all 8 physical cores of a trn2.3xlarge), the whole decode step in one NEFF, 4096-token
 context. At c=8, prefill runs in 256-token chunks inside the same step as the running decodes, and new
