@@ -43,6 +43,7 @@ device; activations pass between NEFFs in shared device buffers.
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
 | v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
+| v7 TP8 LNC1 (chunked-prefill): v6 + persistent rank threads + 1024-token chunk bucket, ISL 1024 / OSL 512 | fa8bd3b | 8702 | 2981 (`usmith entitle --tp 8`) | 114.83 (1 run; p50 115.11) | 0.066 (ISL 1024); c=8: 79.0 tok/s p50, 0.150 s TTFT p90, 618 tok/s |
 | v6 TP8 LNC1, v5 + SBUF residual add + no hp copy, ISL 1024 / OSL 512 | 225193a | 8869 | 2981 (`usmith entitle --tp 8`) | 112.40 (median of 3: 109.99, 112.40, 112.45) | 0.065 (ISL 1024) |
 | v5 TP8 LNC1, one NEFF per step + SBUF all-reduce, 4096-token context, ISL 3500 / OSL 512 | b4cf6de | 9188 | 2981 (`usmith entitle --tp 8`) | 107.22 (1 run, 61 requests) | 0.215 (ISL 3500) |
 | v4 TP8 LNC1, one NEFF per step (step_tp), 4096-token context, ISL 3500 / OSL 512 | c67a6bb | 9432 | 2981 (`usmith entitle --tp 8`) | 105.69 (1 run, 60 requests) | 0.215 (ISL 3500) |
@@ -323,3 +324,32 @@ Next:
 2. Prefix-length buckets for the chunk attention (the fixed 3840-position prior is ~8 ms of each chunk).
 3. 8192 context (ISL 5k / OSL 1k), then 512 / 1024 chunk buckets picked per step.
 4. Mixed v2: one qkv / o_proj over all rows (attention_tkg directly for the decode rows).
+
+## 2026-12-11 Prefix variants, rank threads, 1024 chunk, parity, step profiles (T029 to T032)
+
+Manifest `manifest_pv2` on the box: decode:1, decode:8, prefill:256 and prefill:1024 (chunked, with @p128 /
+@p1024 prefix-buffer variants), mixed:8 (+ @p1024). Server with persistent rank threads (T030).
+
+* c=1 ISL 1024 / OSL 512: 115.1 tok/s p50, TTFT p90 0.066 s (best c=1 so far, 1 run). c=8: 79.0 tok/s
+  p50, TTFT p90 0.150 s, 618 tok/s (1 run). Step p50: decode B=1 8.70 ms, B=8 11.85 ms, mixed 30.2 ms.
+* Parity with vLLM's client (`vllm bench serve`, random 1024 / 256, before T031, 2 runs each): median TPOT
+  8.90 ms, TTFT 108 ms at c=1; 13.8 ms, 151 ms at c=8 (median ITL 11.87 ms). vLLM PR #64979 on one H200:
+  6.01 / 6.40 ms median TPOT (stock nightly, bf16, same lengths). To reach 6 ms at c=1 the step must lose
+  about 2.9 ms.
+* Accuracy: forced gate 0.9883 (below GOAL's 0.99); `logit_gate --fp32-gaps` puts every miss at an fp32
+  top-1/top-2 gap of 0.016 to 0.074 logits, below one bf16 step at those logit values. Batched vs alone
+  differs on 4 of 8 prompts (all near-ties where measured).
+* Step profiles (rank 0, DGE capture, zero inputs): B=1 8638 us (DMA 6788 us, ideal-efficiency 4533 us,
+  1.97 GB read); B=8 12868 us (DMA 10631 us, 5808 us ideal, 2.51 GB). All-reduce after attention 21 to 26 us
+  p50, after MLP 12 to 13 us. The B=8 extra 540 MB is the KV of all 4096 positions for 8 rows: the decode
+  kernel walks every block-table page whatever the sequence length.
+* Weight pre-tiling sized at about 0.25 ms per token (T032), so it waits.
+* nrt async API exists (`nrta_execute_schedule`, `nrta_is_completed` in nrt/nrt_async.h);
+  `USMITH_NRTA=1` (fa8bd3b) schedules every rank from one thread. A/B pending.
+
+Next:
+1. Decode context variants (0011f08): decode:<b>@c1536 / @c2048 walk fewer block-table pages; predicted
+   about 2 ms off the B=8 step and 0.2 ms at B=1 for ISL 1024 / OSL 512. Compiling.
+2. Same variants for the mixed step's decode rows.
+3. USMITH_NRTA A/B, then step N+1 queued behind N with device-side token feedback.
+4. The B=1 gap left after (1): DMA below ideal efficiency (about 2.3 ms) and DMA idle (about 1.85 ms).

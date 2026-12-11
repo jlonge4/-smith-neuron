@@ -3,6 +3,17 @@
 Numbers from earlier builds, moved out of the README. The newest results are in the README; the reason for
 each change is in `TACTICS.md` and the details in `STATUS.md`.
 
+## 2026-12-11 Prefix-buffer variants, persistent rank threads, 1024-token chunk bucket (T029 to T031)
+
+TP8, LNC1, ISL 1024 / OSL 512, `usmith bench`, ~300 s per run.
+
+| build | c=1 per-user tok/s p50 / TTFT p90 | c=8 per-user tok/s p50 / TTFT p90 / output tok/s | runs |
+|---|---|---|---|
+| T031: 1024-token chunk bucket + T030 persistent threads | 115.1 / 0.066 s | 79.0 / 0.150 s / 618 | 1 each |
+| T029: prefix-buffer variants (1024-position prior) | 112.5 / 0.101 s | 77.9 / 0.151 s / 609 | 1 (c=1), 3 (c=8) |
+| T028: mixed steps, 3840-position prior | | 75.8 / 0.184 s / 591 | 2 |
+| main (`1275d0c`), no chunked prefill | 112.4 (p90) / 0.065 s | | 3 |
+
 ## 2026-12-11 Continuous batching (T028)
 
 TP8, LNC1, decode batch 8, ISL 1024 / OSL 512, concurrency 8. Prefill runs as 256-token chunks in the same
