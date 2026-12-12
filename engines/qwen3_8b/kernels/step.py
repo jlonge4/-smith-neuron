@@ -335,26 +335,14 @@ MLP_OUT_SBUF = RESID_SBUF and os.environ.get("USMITH_MLP_OUT_SBUF", "0") == "1" 
 
 
 def _mlp_sbuf_all_reduce_residual(mo_sb, h1, replica_group, i):
-    """mo_sb: this rank's MLP partial sum, SBUF [H0, H1, T] with element (p, j, t) = out[t, p * H1 + j]
-    (nkilib mlp_tkg store_output_in_sbuf). Sum it across ranks in SBUF, add the residual h1 (HBM [T, H])
-    and store h_L{i} [T, H]: no HBM store and reload of the partial sum before the collective."""
-    H0, H1, T = 128, H // 128, B
-    assert tuple(mo_sb.shape) == (H0, H1, T), mo_sb.shape
-    s = nl.ndarray((H0, H1 * T), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"mo_L{i}_sb_out")
-    ncc.all_reduce(srcs=[mo_sb.reshape((H0, H1 * T))], dsts=[s], replica_group=replica_group, op=nl.add)
-    r = nl.ndarray((H0, T * H1), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"r_L{i}")  # [H0, T, H1]
-    nisa.dma_copy(dst=r, src=h1.reshape((T, H)).ap(pattern=[[H1, H0], [H, T], [1, H1]], offset=0))
-    o = nl.ndarray((H0, T * H1), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"o_L{i}")  # [H0, T, H1]
-    for t in range(T):
-        nisa.tensor_tensor(
-            dst=o.ap(pattern=[[T * H1, H0], [1, H1]], offset=t * H1),
-            data1=s.ap(pattern=[[H1 * T, H0], [T, H1]], offset=t),
-            data2=r.ap(pattern=[[T * H1, H0], [1, H1]], offset=t * H1),
-            op=nl.add,
-        )
+    """mo_sb: this rank's MLP partial sum in SBUF [B, H] (nkilib mlp_tkg store_output_in_sbuf with
+    down-projection column tiling). Sum it across ranks in SBUF, add the residual h1 (HBM) and store h_L{i}:
+    no HBM store and reload of the partial sum before the collective."""
+    assert tuple(mo_sb.shape) == (B, H), mo_sb.shape
+    s = nl.ndarray((B, H), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"mo_L{i}_sb_out")
+    ncc.all_reduce(srcs=[mo_sb], dsts=[s], replica_group=replica_group, op=nl.add)
     hn = nl.ndarray((B, H), dtype=mo_sb.dtype, buffer=nl.hbm, name=f"h_L{i}")
-    nisa.dma_copy(dst=hn.ap(pattern=[[H1, H0], [H, T], [1, H1]], offset=0),
-                  src=o.ap(pattern=[[T * H1, H0], [H1, T], [1, H1]], offset=0))
+    nl.store(hn, value=nl.add(nl.load(h1.reshape((B, H))), s))
     return hn
 
 
