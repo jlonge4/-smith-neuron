@@ -102,10 +102,10 @@ def cmd_export(a):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("tactic", "gates", "bench", "pareto", "brief", "lease", "audit"):
+    if argv and argv[0] in ("tactic", "gates", "bench", "pareto", "brief", "lease", "audit", "timeline"):
         mod = {"tactic": "usmith.loop.tactics", "gates": "usmith.loop.gates", "bench": "usmith.bench.client",
                "pareto": "usmith.bench.pareto", "brief": "usmith.loop.brief", "lease": "usmith.loop.lease",
-               "audit": "usmith.loop.audit"}[argv[0]]
+               "audit": "usmith.loop.audit", "timeline": "usmith.profile.timeline"}[argv[0]]
         import importlib
         return importlib.import_module(mod).main(argv[1:])
     ap = argparse.ArgumentParser(prog="usmith", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

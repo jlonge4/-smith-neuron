@@ -44,6 +44,7 @@ core pairs). At most 3 agents at a time.
 usmith programs  campaigns/<c>                         # verify + summarize bucket programs
 usmith entitle   campaigns/<c> --phase decode --bucket 1 --kv-len 2048 [--node-times n.json] [--hardware trn2-lnc1 --tp 1]
 usmith attribute campaigns/<c> --profile-dir <parquet> --map engines.<e>.profile_map:LAYER0 [--hardware ... --tp ...]
+usmith timeline --profile-dir <parquet> [--layers N T_N_US T_2N_US]   # weight-DMA windows, idle gaps, collectives vs concurrent reads
 usmith lower     campaigns/<c> --phase decode --bucket 1 -o build/step_decode_1.py
 usmith export    campaigns/<c> --model-path <hf-model-dir> -o build/     # manifest + per-rank weights
 (cd rust/usmith-serve && cargo run --release --features neuron -- --executor nrt --manifest ../../build/manifest.json)
