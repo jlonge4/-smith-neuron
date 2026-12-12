@@ -407,3 +407,13 @@ Next, in order:
 3. Remaining single-step gaps (c=1 8.67 ms vs 6.18 ms floor): NRTA with a threaded first execution (T034), the
    all-reduce / w_gate prefetch overlap (issue #2 item 4, 73 all-reduces at about 1.2 to 1.35 ms per step), and
    the slow B=8 1536-context variant (12.35 vs 10.95 ms at 2048).
+
+Found on the Mac after the pause (no device):
+* Why decode:8@c1536 is slow: attention_tkg's block-KV path needs blocks per row to be a multiple of 128
+  partitions, and `resize_cache_block_len_for_attention_tkg_kernel` (nkilib attention_tkg_utils) shrinks the
+  16-token page to gcd(16, ctx / 2048 * 16): block length 4 at 1536 (4x the blocks, 1 KB DMAs, DMA transpose off
+  below 8). Block length per context at page 16, LNC1: 1024 -> 8, 1280 -> 2, 1536 -> 4, 2048 -> 16, 2560 -> 4,
+  3072 -> 8, 4096 -> 16. Context variants are only worth building at 2048 and 4096 (and 1024 / 3072 at half
+  block length). At B=1 the KV bytes are small enough that 1536 still wins.
+* Issue #3 "logits only for producing rows" is already true: the mixed step's head scores B + 1 rows (the chunk's
+  last real row and the decode rows), kernels/mixed_tp.py.
