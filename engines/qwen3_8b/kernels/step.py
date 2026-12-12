@@ -331,6 +331,7 @@ def _tp_all_reduce_sbuf(x_local, replica_group, name, keep_sbuf=False):
     return out
 
 
+ATTN_OUT_SBUF = AR_SBUF and os.environ.get("USMITH_ATTN_OUT_SBUF", "0") == "1"  # attention output stays in SBUF for the all-reduce
 MLP_OUT_SBUF = RESID_SBUF and os.environ.get("USMITH_MLP_OUT_SBUF", "0") == "1"  # MLP output stays in SBUF for the all-reduce
 
 
@@ -391,11 +392,17 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
             False, block_tables, k_cache, v_cache, mask, None,
             True, kv_rows,
             wo[i], None, none, None, None, False,
-            False,
+            ATTN_OUT_SBUF,
             pos_ids=pos_ids, sbm=sbm,
         )
     set_dma_name_scope(None)
-    if AR_SBUF:  # the SBUF all-reduce loads the private-HBM attention output directly
+    if ATTN_OUT_SBUF:  # a_rank is SBUF [B, H]: reduce it in place, store the sum once
+        assert tuple(a_rank.shape) == (B, H), a_rank.shape
+        a_sb = nl.ndarray((B, H), dtype=a_rank.dtype, buffer=nl.sbuf, name=f"a_L{i}_sb_out")
+        ncc.all_reduce(srcs=[a_rank], dsts=[a_sb], replica_group=replica_group, op=nl.add)
+        a_total = nl.ndarray((B, H), dtype=a_rank.dtype, buffer=nl.hbm, name=f"a_L{i}")
+        nisa.dma_copy(dst=a_total, src=a_sb)
+    elif AR_SBUF:  # the SBUF all-reduce loads the private-HBM attention output directly
         a_total = _tp_all_reduce(a_rank.reshape((B, H)), replica_group, f"a_L{i}")
     else:
         a_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"a_priv_L{i}")
