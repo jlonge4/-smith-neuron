@@ -11,13 +11,17 @@ under open questions.
 | Compile and serve at LNC1: `NEURON_LOGICAL_NC_CONFIG=1`. At the default LNC2, nkilib's gather fails at B=1: `index size (1) must be divisible by num_shards (2)`. | compile error, 2026-12-09 |
 | LNC1 exposes 8 NeuronCores. Cores share HBM capacity in pairs: core 1 failed to allocate while core 0 held 17 GB; core 4 worked. | serve logs, 2026-12-09 |
 | A process must own both cores of an HBM pair: with `NEURON_RT_VISIBLE_CORES=0` alone, loading a NEFF fails with `TDRV:tdrv_scratchpad_model_init current process does not own all physical cores on HBM, while enabled optimizations assume otherwise`. Use `NEURON_RT_VISIBLE_CORES=0-1` and run on core 0. | prefill stage timing, 2026-12-10 |
-| HBM roof: 648 GB/s for one core, counting read + write bytes, with its pair neighbor idle. Whether the two cores of a pair split this bandwidth is not measured. Measure it before placing TP ranks on both cores of a pair. | `scripts/probe/hbm_roof.py` (512 MiB copy kernel) |
+| HBM roof: measure it with every core copying at once. One core alone reached 622 GB/s (read + write) and both cores of an HBM pair 320 GB/s each; all 8 cores 311 GB/s each (2.49 TB/s for the chip). A one-core roof overstates a TP8 floor by 2x. | `scripts/probe/hbm_roof.py` copy probe on 1, 2, 4, 8 cores, 2026-12-11 |
 | `nki.execute` writes `$NKI_ARTIFACTS_DIR/kernel.neff`, then raises ImportError because nrtpy is not in the image. That is expected: the Rust `nrt` executor runs the NEFF. | every compile |
 | NKI parses kernel source from a file. A generated kernel (for example one with a per-layer argument list) must be written to a `.py` file and imported. | `device.py:layers_source` |
 | libnrt refuses a collective NEFF unless `NEURON_RT_ROOT_COMM_ID` is set. On one node use `127.0.0.1:<port>`. | commit d8918d5 |
 | One engine process has one LNC setting (`NEURON_LOGICAL_NC_CONFIG`): every NEFF it loads (prefill and decode) must be compiled at that LNC. | engine design |
 | At LNC1 with `NKI_LNC1_SHARED_HBM=1`, a `nl.shared_hbm` tensor is one buffer for both cores of an HBM pair (0-1, 2-3, ...). Two TP ranks on one pair overwrite each other's `shared_hbm` intermediates: nkilib's gpt_oss `attention_block_tkg` fork keeps its attention output, folded positions and KV indices there, so TP4 at LNC1 gave one correct and one wrong rank per pair, varying run to run. Private `nl.hbm` is per core. TP across paired cores at LNC1 needs kernels with no `shared_hbm` intermediates. | 1-layer TP4 device runner, 2026-12-10 |
 | Each NEFF launch per step costs time: merging a step's NEFFs into fewer launches is a direction to measure (one campaign saved 0.1 ms per launch removed). | campaign TACTICS |
+| An 8-rank all-reduce of 8 KB per rank takes 8-11 us when nothing else uses DMA, and 21-33 us when weight loads run beside it (the collective shares the DMA engines). The compiler hoists independent weight loads into the collective's window. | 4-layer TP8 decode profile, CcOp vs DmaPacketAggregated windows, 2026-12-11 |
+| A kernel output stored to HBM and reloaded by the next op costs about 15 us on the critical path for an 8 KB tile (the store starts about 5 us after it is issued, then the reload). | same profile, MLP output before its all-reduce |
+| A collective NEFF's first execution runs the communicator bootstrap inside every rank's execute call. Scheduling ranks one at a time from one thread deadlocks it; run the first execution from all rank threads at once. | async runtime attempt, 2026-12-11 |
+| nkilib block-KV attention needs blocks per row to be a multiple of 128 partitions and shrinks the page to fit; a context that forces a small block (1536 tokens: 4-token blocks) was slower than a longer context with 16-token blocks. Time every context variant. | decode context variants, 2026-12-11 |
 
 ## Entitlement on the host you run on
 
@@ -72,8 +76,8 @@ Facts from putting all decoder layers of a model in one NEFF with nkilib's trans
   export (~45-50 GB RSS) and a second build ran at once). Run one weight export or engine build at a
   time, and lease its memory first: `usmith lease acquire --owner <name> --cores "" --mem-gb <peak>`.
   Delete NEFF and engine directories you no longer need.
-* Large files (weights, NEFF directories, logs over a few MB) go on local disk or `/dev/shm`, not in a
-  home directory that syncs to object storage. `/dev/shm` is lost when the host goes away, so commit
-  code and copy small results off the host as you go.
+* Large files (weights, NEFF directories, logs over a few MB) go on local disk, not in `/dev/shm` (RAM, see
+  above) and not in a home directory that syncs to object storage. Commit code and copy small results off
+  the host as you go.
 * Verify every number an agent reports against its primary evidence (profile row, benchmark JSON,
   timing output) before recording it. A per-phase table must sum to the measured total.

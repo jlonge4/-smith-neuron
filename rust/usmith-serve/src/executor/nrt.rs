@@ -21,7 +21,9 @@
 //!   each step concurrently; rank 0's `next_tokens` is the result.
 //!
 //! v0 runtime choices that are optimization directions, not settled design:
-//! one scoped thread per rank per step (persistent per-rank threads next),
+//! persistent per-rank threads (`pool::RankPool`; `USMITH_NRTA=1` queues every rank with `nrta_execute_schedule`
+//! from one thread instead; `USMITH_SCOPED_THREADS=1` restores a scoped thread per
+//! rank per call),
 //! synchronous `nrt_execute` (nrt_async.h next), and host-written inputs every
 //! step (device-side token feedback next).
 
@@ -33,6 +35,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use super::pool::{Job, RankPool};
 use super::staged::{self, NEXT_TOKENS, Plan, ProgramSpec, Target};
 use super::{Executor, Phase, StepInputs};
 use crate::config::{Layout, ModelInfo};
@@ -93,6 +96,16 @@ unsafe extern "C" {
     fn nrt_destroy_tensor_set(set: *mut *mut NrtTensorSet);
     fn nrt_add_tensor_to_tensor_set(set: *mut NrtTensorSet, name: *const c_char, tensor: *mut NrtTensor) -> NrtStatus;
     fn nrt_execute(model: *mut NrtModel, inputs: *const NrtTensorSet, outputs: *mut NrtTensorSet) -> NrtStatus;
+    // nrt/nrt_async.h: queue an execution on the LNC's compute XU (queue 0); `ret` is written on completion
+    fn nrta_execute_schedule(
+        model: *mut NrtModel,
+        inputs: *const NrtTensorSet,
+        outputs: *mut NrtTensorSet,
+        queue: c_int,
+        ret: *mut NrtStatus,
+        seq: *mut u64,
+    ) -> NrtStatus;
+    fn nrta_is_completed(seq: u64, done: *mut bool) -> NrtStatus;
     fn nrt_tensor_allocate(
         placement: c_int,
         vnc: c_int,
@@ -294,6 +307,16 @@ impl LoadedNeff {
         )
     }
 
+    /// Queue this NEFF (nrt_async.h). `ret` must stay valid until the returned sequence completes.
+    fn schedule(&self, ret: *mut NrtStatus) -> Result<u64> {
+        let mut seq = 0u64;
+        ck(
+            unsafe { nrta_execute_schedule(self.model, self.in_set.0, self.out_set.0, 0, ret, &mut seq) },
+            "nrta_execute_schedule",
+        )?;
+        Ok(seq)
+    }
+
     pub fn info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }
@@ -355,6 +378,10 @@ struct Manifest {
     eos_id: Vec<i32>,
     tokenizer: Option<String>,
     #[serde(default)]
+    prefill_back_pad: bool,
+    #[serde(default)]
+    mixed_chunk: Option<usize>,
+    #[serde(default)]
     neffs: HashMap<String, String>,
     programs: HashMap<String, ProgramSpec>,
     resident: Vec<ResidentSpec>,
@@ -377,7 +404,10 @@ struct Program {
 pub struct NrtExecutor {
     // field order = drop order: programs before resident tensors
     programs: Vec<Program>,
-    index: HashMap<(Phase, usize), usize>,
+    index: HashMap<(Phase, usize), Vec<usize>>,
+    pool: Option<RankPool>,
+    /// USMITH_NRTA=1: queue every rank with nrta_execute_schedule from this thread and poll for completion
+    nrta: bool,
     _resident: Vec<HashMap<String, DevTensor>>,
 }
 
@@ -519,12 +549,33 @@ impl NrtExecutor {
         }
 
         let mut names: HashMap<usize, String> = HashMap::new();
-        for (k, i) in &index {
-            names.entry(*i).or_insert_with(|| format!("{}:{}", k.0.as_str(), k.1));
+        for (k, v) in &index {
+            for i in v {
+                names.entry(*i).or_insert_with(|| format!("{}:{}", k.0.as_str(), k.1));
+            }
         }
         let mut programs = Vec::with_capacity(plans.len());
         for (i, plan) in plans.iter().enumerate() {
             programs.push(load_program(&names[&i], plan, &neffs, &resident, start_core)?);
+        }
+        let mut prefill_prior: HashMap<usize, usize> = HashMap::new();
+        let mut mixed_prior: Option<usize> = None;
+        for ((ph, b), v) in &index {
+            for &i in v {
+                let Some(kv) = plans[i].paged_kv.as_ref() else { continue };
+                match ph {
+                    // prefill:1 runs the decode NEFF, which attends through the block tables: any start fits
+                    Phase::Prefill if *b == 1 => {
+                        prefill_prior.insert(1, usize::MAX);
+                    }
+                    Phase::Prefill => {
+                        let e = prefill_prior.entry(*b).or_insert(0);
+                        *e = (*e).max(kv.prior);
+                    }
+                    Phase::Mixed => mixed_prior = Some(mixed_prior.unwrap_or(0).max(kv.prior)),
+                    Phase::Decode => {}
+                }
+            }
         }
         let info = ModelInfo {
             layout: m.layout,
@@ -532,11 +583,18 @@ impl NrtExecutor {
             prefill_buckets: m.prefill_buckets,
             vocab: m.vocab,
             eos_id: m.eos_id,
+            prefill_back_pad: m.prefill_back_pad,
+            mixed_chunk: m.mixed_chunk,
+            prefill_prior,
+            mixed_prior,
         };
         Ok((
             NrtExecutor {
                 programs,
                 index,
+                pool: (m.tp > 1 && std::env::var("USMITH_SCOPED_THREADS").as_deref() != Ok("1"))
+                    .then(|| RankPool::new(m.tp)),
+                nrta: std::env::var("USMITH_NRTA").as_deref() == Ok("1"),
                 _resident: resident,
             },
             info,
@@ -547,10 +605,28 @@ impl NrtExecutor {
 
 impl Executor for NrtExecutor {
     fn run(&mut self, phase: Phase, bucket: usize, inputs: &StepInputs) -> Result<Vec<i32>> {
-        let p = &self.programs[*self
+        let variants = self
             .index
             .get(&(phase, bucket))
-            .with_context(|| format!("no program {}:{bucket}", phase.as_str()))?];
+            .with_context(|| format!("no program {}:{bucket}", phase.as_str()))?;
+        // variants: chunked programs by prefix buffer, decode programs by context; run the smallest that fits
+        let i = if variants.len() == 1 {
+            variants[0]
+        } else {
+            let fits = |i: usize| {
+                self.programs[i].paged_kv.as_ref().is_none_or(|kv| {
+                    let dec = &inputs.positions[kv.chunk.min(inputs.positions.len())..];
+                    let start = if kv.chunk > 0 || phase == Phase::Prefill {
+                        inputs.positions[0]
+                    } else {
+                        0
+                    };
+                    kv.fits(start, dec.iter().copied().max().unwrap_or(0))
+                })
+            };
+            staged::pick(variants, fits)
+        };
+        let p = &self.programs[i];
         let bytes = staged::step_input_bytes(&inputs.named(phase), bucket, p.paged_kv.as_ref())?;
         for ins in &p.inputs {
             for (name, b) in &bytes {
@@ -568,6 +644,10 @@ impl Executor for NrtExecutor {
             }
         }
         for (ci, ranks) in p.calls.iter().enumerate() {
+            if self.nrta {
+                schedule_and_wait(ranks).with_context(|| format!("{}:{bucket} call {ci}", phase.as_str()))?;
+                continue;
+            }
             if ranks.len() == 1 {
                 ranks[0]
                     .execute()
@@ -575,20 +655,34 @@ impl Executor for NrtExecutor {
                 continue;
             }
             let ptrs: Vec<SendPtr> = ranks.iter().map(|r| SendPtr(r as *const LoadedNeff)).collect();
-            let results: Vec<Result<()>> = std::thread::scope(|s| {
-                let hs: Vec<_> = ptrs
+            let results: Vec<Result<()>> = if let Some(pool) = &self.pool {
+                // run() returns only after every job finished, so the pointers outlive their use
+                let jobs: Vec<Job> = ptrs
                     .into_iter()
                     .map(|p| {
-                        s.spawn(move || {
+                        Box::new(move || {
                             let p = p;
                             unsafe { &*p.0 }.execute()
-                        })
+                        }) as Job
                     })
                     .collect();
-                hs.into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
-                    .collect()
-            });
+                pool.run(jobs)
+            } else {
+                std::thread::scope(|s| {
+                    let hs: Vec<_> = ptrs
+                        .into_iter()
+                        .map(|p| {
+                            s.spawn(move || {
+                                let p = p;
+                                unsafe { &*p.0 }.execute()
+                            })
+                        })
+                        .collect();
+                    hs.into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| bail!("rank thread panicked")))
+                        .collect()
+                })
+            };
             for (r, res) in results.into_iter().enumerate() {
                 res.with_context(|| format!("{}:{bucket} call {ci}, rank {r}", phase.as_str()))?;
             }
@@ -604,8 +698,54 @@ impl Executor for NrtExecutor {
     }
 }
 
+/// Queue one call on every rank, then spin until all complete; each rank's completion status is checked.
+fn schedule_and_wait(ranks: &[LoadedNeff]) -> Result<()> {
+    const PENDING: NrtStatus = -1;
+    let mut rets = vec![PENDING; ranks.len()];
+    let mut seqs = Vec::with_capacity(ranks.len());
+    for (r, ln) in ranks.iter().enumerate() {
+        match ln.schedule(&mut rets[r]) {
+            Ok(s) => seqs.push(s),
+            Err(e) => {
+                let _ = wait_all(&seqs);
+                return Err(e.context(format!("rank {r}")));
+            }
+        }
+    }
+    wait_all(&seqs)?;
+    for (r, ret) in rets.iter().enumerate() {
+        if *ret != NRT_SUCCESS {
+            bail!("rank {r}: execution finished with NRT_STATUS {ret}");
+        }
+    }
+    Ok(())
+}
+
+fn wait_all(seqs: &[u64]) -> Result<()> {
+    const NRT_INVALID: NrtStatus = 2;
+    let t0 = std::time::Instant::now();
+    for &s in seqs {
+        loop {
+            let mut done = false;
+            let st = unsafe { nrta_is_completed(s, &mut done) };
+            if done {
+                break;
+            }
+            if st == NRT_INVALID {
+                bail!("nrta_is_completed: sequence {s} is not valid");
+            }
+            if t0.elapsed() > std::time::Duration::from_secs(60) {
+                bail!("sequence {s} not complete after 60 s");
+            }
+            std::hint::spin_loop();
+        }
+    }
+    Ok(())
+}
+
 impl Drop for NrtExecutor {
     fn drop(&mut self) {
+        self.pool = None; // join the rank threads before unloading
         self.programs.clear();
         self._resident.clear();
         close();

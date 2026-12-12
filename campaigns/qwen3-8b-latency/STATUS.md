@@ -43,6 +43,9 @@ device; activations pass between NEFFs in shared device buffers.
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
 | v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
+| v8 TP8 LNC1: v7 + decode context 2048 + attention and MLP all-reduce inputs in SBUF (T033, T035, T036), ISL 1024 / OSL 512 | 76365e5 | 8040 | 6179 (`usmith entitle --tp 8`, 311 GB/s all-core roof) | 124.41 (1 run; p50 124.60) | 0.065 (ISL 1024); c=8: 92.2 tok/s p50, 0.150 s TTFT p90, 719 tok/s |
+| (rows below: floors computed with the old one-core 648 GB/s roof; at 311 GB/s the TP8 floor is 6179 us) | | | | | |
+| v7 TP8 LNC1 (chunked-prefill): v6 + persistent rank threads + 1024-token chunk bucket, ISL 1024 / OSL 512 | fa8bd3b | 8702 | 2981 (`usmith entitle --tp 8`) | 114.83 (1 run; p50 115.11) | 0.066 (ISL 1024); c=8: 79.0 tok/s p50, 0.150 s TTFT p90, 618 tok/s |
 | v6 TP8 LNC1, v5 + SBUF residual add + no hp copy, ISL 1024 / OSL 512 | 225193a | 8869 | 2981 (`usmith entitle --tp 8`) | 112.40 (median of 3: 109.99, 112.40, 112.45) | 0.065 (ISL 1024) |
 | v5 TP8 LNC1, one NEFF per step + SBUF all-reduce, 4096-token context, ISL 3500 / OSL 512 | b4cf6de | 9188 | 2981 (`usmith entitle --tp 8`) | 107.22 (1 run, 61 requests) | 0.215 (ISL 3500) |
 | v4 TP8 LNC1, one NEFF per step (step_tp), 4096-token context, ISL 3500 / OSL 512 | c67a6bb | 9432 | 2981 (`usmith entitle --tp 8`) | 105.69 (1 run, 60 requests) | 0.215 (ISL 3500) |
@@ -132,7 +135,7 @@ Open on the base: TP4 decode numerics (77% relative error per layer in simulatio
 compile (duplicate DMA names with mainline attention_block_tkg).
 
 ## Open directions (TP1 attribution, before the plan above)
-Gap at TP1/B=1: 42.2 ms measured vs 23.8 ms floor (`usmith entitle --hardware trn2-lnc1 --tp 1`).
+Gap at TP1/B=1: 42.2 ms measured vs a 23.8 ms bound at the one-core 648 GB/s roof (`usmith entitle --hardware trn2-lnc1 --tp 1`).
 1. MLP: about 322 us/layer over its floor (1.69x), about 11.6 ms/step. Two nkilib-argument
    directions dropped (T011, T012); a from-scratch TP4 MLP was dropped (T014). Next: profile nkilib's
    MLP at the TP4 shard (445 us vs 116 us floor) and remove its losses in a vendored copy.
@@ -202,7 +205,7 @@ of a pair overwrote each other. Fix: trace those calls with `shared_hbm` mapped 
 (methodology/LOOP.md "Prove small, tune, then scale").
 
 Measured on trn2.3xlarge, TP4 at LNC1 (cores 0-3), 36-layer single NEFF: greedy tokens coherent and
-identical over 4 repeats; decode step exec p50 18.3 ms, against 42.2 ms at TP1 and a 5.93 ms floor. Prefill still runs
+identical over 4 repeats; decode step exec p50 18.3 ms, against 42.2 ms at TP1 and a 5.93 ms bound at the old one-core roof. Prefill still runs
 one token per step through the decode NEFF. Benchmark JSON not captured yet.
 
 ## 2026-12-10 TP4 prefill works (merged into rust-serving-engine)
@@ -239,7 +242,7 @@ and attribute it against entitlement first.
 ## 2026-12-10 TP8 at LNC1 (USMITH_TP=8, all 8 cores)
 
 TP8 decode and prefill layers match NumPy on every rank (Correctness checks above). 36-layer decode
-13.8 ms against a 2.98 ms floor; TP4 decode is 18.8 ms. Prefill at C=3584: 214.7 ms server step p50 (TP4 366.6 ms).
+13.8 ms against a 2.98 ms bound at the old one-core roof; TP4 decode is 18.8 ms. Prefill at C=3584: 214.7 ms server step p50 (TP4 366.6 ms).
 `usmith bench` ISL 3500 / OSL 512, 1 run: interactivity p90 71.87 tok/s, TTFT p90 0.216 s
 (`bench/tp8_lnc1_isl3500_osl512.jsonl`). vllm-neuron 0.24 reference: TPOT 70.9 ms, TTFT 242 ms (TP4 LNC2,
 8 physical cores). Only the 3584 prefill bucket is compiled at TP8, so shorter prompts pad to 3584.
@@ -303,3 +306,136 @@ Questions for the human:
 
 v6 (T027): SBUF residual add and no private copy of h (issue #2 item 2): decode 9.21 -> 8.87 ms, primary metric
 median 107.98 -> 112.40 tok/s p90. Issue #1 (TP4 wrong tokens) is outdated: fixed by private HBM intermediates.
+
+## 2026-12-11 Continuous batching (branch chunked-prefill, TP8 LNC1, T028)
+
+One manifest (`device` build at USMITH_DECODE_B=8, USMITH_KV_SEQS=8, 4096 context) with four programs on
+shared KV caches: decode:1 (the v6 fused step), decode:8, prefill:256 (chunked: attention over the cached
+prefix, back-padded) and mixed:8 (one 256-row chunk plus 8 decode rows per step, shared all-reduce + MLP,
+`kernels/mixed_tp.py`). The engine runs a mixed step whenever a prompt waits, requests decode and a slot is
+free; finished prompts join the decode rows on the next step.
+
+c=8, ISL 1024 / OSL 512, 300 s, one run: TTFT p90 0.512 -> 0.184 s, interactivity p90 56.0 -> 75.7 tok/s,
+output 445.5 -> 592.0 tok/s (vs T021). Step p50: decode B=8 11.8 ms, mixed 36.7 ms, chunk alone 31.3 ms.
+Checks: 1-layer device vs NumPy for chunked prefill and the mixed step (all ranks); recall 1008..3492 alone
+and 4 at once; forced 0.9883 (3 of 256). Batched vs alone differs on 2-3 of 8 prompts, at bf16 near-ties
+only (fp32 top-1/top-2 gaps 0.008-0.097).
+
+Next:
+1. Median of 3 at c=8; c=1 on this manifest (should stay at the v6 112.4 tok/s path: prefill:256 + decode:1).
+2. Prefix-length buckets for the chunk attention (the fixed 3840-position prior is ~8 ms of each chunk).
+3. 8192 context (ISL 5k / OSL 1k), then 512 / 1024 chunk buckets picked per step.
+4. Mixed v2: one qkv / o_proj over all rows (attention_tkg directly for the decode rows).
+
+## 2026-12-11 Prefix variants, rank threads, 1024 chunk, parity, step profiles (T029 to T032)
+
+Manifest `manifest_pv2` on the box: decode:1, decode:8, prefill:256 and prefill:1024 (chunked, with @p128 /
+@p1024 prefix-buffer variants), mixed:8 (+ @p1024). Server with persistent rank threads (T030).
+
+* c=1 ISL 1024 / OSL 512: 115.1 tok/s p50, TTFT p90 0.066 s (best c=1 so far, 1 run). c=8: 79.0 tok/s
+  p50, TTFT p90 0.150 s, 618 tok/s (1 run). Step p50: decode B=1 8.70 ms, B=8 11.85 ms, mixed 30.2 ms.
+* Parity with vLLM's client (`vllm bench serve`, random 1024 / 256, before T031, 2 runs each): median TPOT
+  8.90 ms, TTFT 108 ms at c=1; 13.8 ms, 151 ms at c=8 (median ITL 11.87 ms). vLLM PR #64979 on one H200:
+  6.01 / 6.40 ms median TPOT (stock nightly, bf16, same lengths). To reach 6 ms at c=1 the step must lose
+  about 2.9 ms.
+* Accuracy: forced gate 0.9883 (below GOAL's 0.99); `logit_gate --fp32-gaps` puts every miss at an fp32
+  top-1/top-2 gap of 0.016 to 0.074 logits, below one bf16 step at those logit values. Batched vs alone
+  differs on 4 of 8 prompts (all near-ties where measured).
+* Step profiles (rank 0, DGE capture, zero inputs): B=1 8638 us (DMA 6788 us, ideal-efficiency 4533 us,
+  1.97 GB read); B=8 12868 us (DMA 10631 us, 5808 us ideal, 2.51 GB). All-reduce after attention 21 to 26 us
+  p50, after MLP 12 to 13 us. The B=8 extra 540 MB is the KV of all 4096 positions for 8 rows: the decode
+  kernel walks every block-table page whatever the sequence length.
+* Weight pre-tiling sized at about 0.25 ms per token (T032), so it waits.
+* nrt async API exists (`nrta_execute_schedule`, `nrta_is_completed` in nrt/nrt_async.h);
+  `USMITH_NRTA=1` (fa8bd3b) schedules every rank from one thread. A/B pending.
+
+Next:
+1. Decode context variants (0011f08): decode:<b>@c1536 / @c2048 walk fewer block-table pages; predicted
+   about 2 ms off the B=8 step and 0.2 ms at B=1 for ISL 1024 / OSL 512. Compiling.
+2. Same variants for the mixed step's decode rows.
+3. USMITH_NRTA A/B, then step N+1 queued behind N with device-side token feedback.
+4. The B=1 gap left after (1): DMA below ideal efficiency (about 2.3 ms) and DMA idle (about 1.85 ms).
+
+## Paused 2026-12-11 04:45 UTC (box stopped)
+
+Resume from branch `chunked-prefill` at `0011f08` or later. Interrupted, not measured:
+* USMITH_NRTA=1 A/B: the server started; gates and the 120 s bench did not finish.
+* Decode context variants: step_tp / step_tp_b1 at USMITH_DECODE_CTX=1536 and 2048 were not compiled yet.
+To rebuild on a fresh box: the B=8 build (USMITH_TP=8 USMITH_DECODE_B=8 USMITH_KV_SEQS=8
+USMITH_TP4_CONTEXT=4096), step_tp_b1 (add-decode-step-tp), prefill 256c / 1024c with --chunked and the
+@p128 / @p1024 variants, mixed_256 (+ --prior 1024), then add_prefill_tp4 / add_mixed_tp4 /
+add_prior_variants / add_decode_ctx_variants; list only programs whose NEFF exists (T031 lesson).
+
+## 2026-12-11 Decode context variants, GOAL gate at 2,048 positions, floor correction (T033, T034)
+
+New box (same image), rebuilt from the recipe above.
+* T033 kept: `decode:<b>@c2048`. Same-box c=8 1024/512: 79.3 -> 88.6 tok/s per user, 620 -> 691 tok/s;
+  c=1 114.9 -> 115.3. Standalone B=8 step 13.21 -> 10.95 ms. The 1536 variant is slower at B=8 (12.35 ms) and is
+  not served; at B=1 it is the fastest (8.64 ms). Cause open.
+* GOAL gate: `logit_gate.py --ref hf --tokens 512 --forced --fp32-gaps` (4 prompts x 512 = 2,048 positions, HF fp32
+  reference) gives 0.9922, 16 misses, all fp32 near-ties (top-1/top-2 gap 0.016 to 0.160). This passes GOAL's
+  ">= 99% over 2,048 positions"; the old 256-position run (0.9883) could not resolve 99%. The free-running
+  64-token exact match still fails on "Trainium is" (token 5), as on main.
+* T034 dropped for now: USMITH_NRTA=1 deadlocks in the 8-rank collective bootstrap on the first request.
+* Roof correction: the 2.98 ms decode bound used roofs.json's 648 GB/s, measured on one core with its HBM
+  neighbor idle. Eight cores at that rate would need 5.2 TB/s; the chip spec is 2.9 TB/s (about 362 GB/s per core),
+  so the B=1 bound is at least 5.3 ms at spec (measured below: 6.18 ms) plus collectives. Stream probe (load + sum, 512 MiB per core): 224 GB/s on 1
+  core, 213 GB/s per core with all 8 at once (1.70 TB/s total), limited by the kernel, not HBM. An 8-core copy
+  probe is needed to replace roofs.json.
+* Reference logits caches (ref64.json, ref512hf.json) are kept off the repo with the box scripts.
+* 8-core copy probe (512 MiB HBM->HBM per core): 1 core 1.724 ms (622 GB/s read + write), 2 cores of a pair
+  3.358 ms (320 GB/s each), 4 cores 3.367 ms, 8 cores 3.447 ms (311 GB/s each, 2.49 TB/s for the chip). A core's
+  bandwidth halves when its HBM pair neighbor is busy. roofs.json now holds 311 GB/s. Decode floor at TP8, B=1,
+  kv 1536: 6.18 ms (`usmith entitle ... --tp 8`); at B=8 with the KV of 8 rows at about 1280 positions it is about
+  6.8 ms. vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) median TPOT on one H200; both are below these
+  floors, so at bf16 weights and one token per step this chip cannot reach them. Fewer bytes per token is the
+  only way under: several tokens per weight read (speculative decoding with greedy verification), or smaller
+  weights (a GOAL question).
+* Parity, `vllm bench serve` 1024/256, T033 build, 2 runs each: c=1 median TPOT 8.68 / 8.67 ms, median TTFT
+  69.4 / 68.0 ms, 108.4 / 108.7 tok/s; c=8 median TPOT 12.34 / 12.35 ms, median ITL 10.25 / 10.26 ms, median
+  TTFT 149.5 / 149.5 ms (p90 220 / 180), 604 / 605 tok/s.
+
+## Paused 2026-12-11 18:25 UTC until next week (box stopped)
+
+Branch `chunked-prefill`. Not merged to main yet: GOAL's fresh-subagent review has not run.
+On a new box: rebuild the engine (about 25 min of compiles) and restore the cached reference logits so the
+gates skip the reference build. The vllm bench venv needs `transformers<4.57` with vllm 0.11.0.
+Next, in order:
+1. Fresh-subagent review of chunked-prefill, `usmith gates` on the box, then merge to main if both pass.
+2. The floors say bf16 at one token per step cannot reach the H200 numbers on this chip (6.18 ms floor at c=1
+   vs 6.01 ms). Decide with the human between speculative decoding (greedy-verified, several tokens per weight
+   read) and smaller weights (a GOAL question) before more single-step work.
+3. Remaining single-step gaps (c=1 8.67 ms vs 6.18 ms floor): NRTA with a threaded first execution (T034), the
+   all-reduce / w_gate prefetch overlap (issue #2 item 4, 73 all-reduces at about 1.2 to 1.35 ms per step), and
+   the slow B=8 1536-context variant (12.35 vs 10.95 ms at 2048).
+
+Found on the Mac after the pause (no device):
+* Why decode:8@c1536 is slow: attention_tkg's block-KV path needs blocks per row to be a multiple of 128
+  partitions, and `resize_cache_block_len_for_attention_tkg_kernel` (nkilib attention_tkg_utils) shrinks the
+  16-token page to gcd(16, ctx / 2048 * 16): block length 4 at 1536 (4x the blocks, 1 KB DMAs, DMA transpose off
+  below 8). Block length per context at page 16, LNC1: 1024 -> 8, 1280 -> 2, 1536 -> 4, 2048 -> 16, 2560 -> 4,
+  3072 -> 8, 4096 -> 16. Context variants are only worth building at 2048 and 4096 (and 1024 / 3072 at half
+  block length). At B=1 the KV bytes are small enough that 1536 still wins.
+* Issue #3 "logits only for producing rows" is already true: the mixed step's head scores B + 1 rows (the chunk's
+  last real row and the decode rows), kernels/mixed_tp.py.
+
+Kernel track (next box, after the merge review): vendor the image's nkilib kernels used by the step (attention_block_tkg
+from c128_giga_kernel, attention_tkg, qkv, mlp, gather and their utils) into engines/qwen3_8b/kernels/vendor; rebuild and
+check a no-op (B=8 c2048 10.95 ms, B=1 c2048 8.82 ms, 2,048-position gate 0.9922); replace the trace-time patches with
+source edits; then specialize largest loss first: weight-load DMA efficiency (about 2 ms below ideal at B=1), all-reduce
+overlap with the next weight prefetch (73 per step, 1.2 to 1.35 ms), 16-token blocks at 1536 context. Upstream main
+(7c9c531) no longer has c128_giga_kernel, so vendoring the image's copy is also what keeps the build reproducible.
+
+## 2026-12-12 SBUF all-reduce inputs (T035, T036), review fixes
+
+* Per-layer isolation (`USMITH_STEP_LAYERS`, `usmith timeline`) found two HBM round trips per layer before
+  the all-reduces. nkilib options removed both: MLP `store_output_in_sbuf`, attention `out_in_sb`. 36-layer
+  step: B=1 8.83 -> 8.23 ms, B=8 10.93 -> 10.46 ms. c=1 124.4 tok/s p90 (was 115.3), c=8 92.2 tok/s per user
+  and 719 tok/s (was 88.6 and 691). Gates unchanged (forced 0.9922 over 2048, recall 4/4).
+* Fresh-subagent review of everything not on main: fixed prefill bucket choice by chunk start (a long
+  prompt could fail every request), prefix-0 chunked buckets, and mixed chunks past the mixed prefix buffer.
+  Known, not fixed: the opt-in `USMITH_NRTA` path returns after a 60 s timeout while the device may still
+  write its return slots (T034 dropped that path); a panic in rank 0 of `RankPool::run` could leave workers
+  with dangling pointers (execute returns `Result`, so no known trigger).
+* Next: all-reduce contention with weight prefetch (about 20 us per layer), wqkv/wo load rate, 512-token
+  mixed chunk (running), B=16.

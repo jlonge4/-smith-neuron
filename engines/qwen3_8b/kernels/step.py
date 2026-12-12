@@ -1,5 +1,6 @@
 """The Qwen3-8B device step kernels (see engines/qwen3_8b/device.py). Neuron host only: imports nki."""
 
+import importlib
 import os
 from contextlib import contextmanager
 
@@ -7,23 +8,32 @@ import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
-import nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention_block_tkg as _ga_mod
 from nkilib.core.max.cascaded_max import cascaded_max
 from nkilib.core.mlp import mlp as M
 from nkilib.core.qkv import qkv as Q
 from nkilib.core.utils.allocator import SbufManager
 from nkilib.experimental.misc.gather import gather
 from nkilib.experimental.transformer import attention_block_tkg as A
-from nkilib.models.gpt_oss.c128_giga_kernel.core.utils import dma_names as _dm
-from nkilib.models.gpt_oss.c128_giga_kernel.core.utils.dma_names import (
-    set_dma_name_scope,
-)
-from nkilib.models.gpt_oss.c128_giga_kernel.experimental.trace_caches import (
-    reset_trace_state,
-)
-from nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer import (
-    attention_block_tkg as GA,
-)
+
+# The giga-kernel fork that provides attention_block_tkg. USMITH_GIGA picks another self-contained fork package
+# (e.g. c1024_giga_kernel from upstream nki-library) for isolated A/B builds; the default is the image's c128.
+GIGA = os.environ.get("USMITH_GIGA", "c128_giga_kernel")
+_pkg = f"nkilib.models.gpt_oss.{GIGA}"
+_ga_mod = importlib.import_module(f"{_pkg}.experimental.transformer.attention_block_tkg")
+GA = _ga_mod
+_dm = importlib.import_module(f"{_pkg}.core.utils.dma_names")
+set_dma_name_scope = _dm.set_dma_name_scope
+try:
+    reset_trace_state = importlib.import_module(f"{_pkg}.experimental.trace_caches").reset_trace_state
+except ImportError:  # forks without trace_caches: clear their trace-scoped module caches and FIFOs by name
+    _att_mod = importlib.import_module(f"{_pkg}.core.attention.attention_tkg")
+
+    def reset_trace_state():
+        for mod in (_att_mod, _ga_mod):
+            for name, val in vars(mod).items():
+                if name.startswith("_") and name.upper() == name and isinstance(val, (dict, list)) and any(t in name for t in ("CACHE", "FIFO", "SCRATCH", "UPFRONT", "CAPTURE")):
+                    val.clear()
+        set_dma_name_scope(None)
 
 
 @contextmanager
@@ -182,8 +192,9 @@ def head_tp(x, norm, lm_head_shard, vocab_base):
     return head_tp_body(x, norm, lm_head_shard, vocab_base, ncc.ReplicaGroup([list(range(TP4))]))
 
 
-def head_tp_body(x, norm, lm_head_shard, vocab_base, group):
-    vr, tp = lm_head_shard.shape[1], TP4
+def head_tp_body(x, norm, lm_head_shard, vocab_base, group, n=None):
+    """n rows (default B); vocab_base is [n, 1]."""
+    vr, tp, B = lm_head_shard.shape[1], TP4, (globals()["B"] if n is None else n)
     xp = nl.ndarray((B, H), dtype=x.dtype, buffer=nl.hbm, name="head_x")
     nl.store(xp, value=nl.load(x.reshape((B, H))))
     with _private_shared_hbm():
@@ -320,6 +331,22 @@ def _tp_all_reduce_sbuf(x_local, replica_group, name, keep_sbuf=False):
     return out
 
 
+ATTN_OUT_SBUF = AR_SBUF and os.environ.get("USMITH_ATTN_OUT_SBUF", "1") == "1"  # attention output stays in SBUF for the all-reduce
+MLP_OUT_SBUF = RESID_SBUF and os.environ.get("USMITH_MLP_OUT_SBUF", "1") == "1"  # MLP output stays in SBUF for the all-reduce
+
+
+def _mlp_sbuf_all_reduce_residual(mo_sb, h1, replica_group, i):
+    """mo_sb: this rank's MLP partial sum in SBUF [B, H] (nkilib mlp_tkg store_output_in_sbuf with
+    down-projection column tiling). Sum it across ranks in SBUF, add the residual h1 (HBM) and store h_L{i}:
+    no HBM store and reload of the partial sum before the collective."""
+    assert tuple(mo_sb.shape) == (B, H), mo_sb.shape
+    s = nl.ndarray((B, H), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"mo_L{i}_sb_out")
+    ncc.all_reduce(srcs=[mo_sb], dsts=[s], replica_group=replica_group, op=nl.add)
+    hn = nl.ndarray((B, H), dtype=mo_sb.dtype, buffer=nl.hbm, name=f"h_L{i}")
+    nl.store(hn, value=nl.add(nl.load(h1.reshape((B, H))), s))
+    return hn
+
+
 def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
                       ln1, wqkv, q_norm, k_norm, wo, ln2, w_gate, w_up, w_down,
                       k_cache, v_cache, replica_group, h_private=False):
@@ -365,11 +392,17 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
             False, block_tables, k_cache, v_cache, mask, None,
             True, kv_rows,
             wo[i], None, none, None, None, False,
-            False,
+            ATTN_OUT_SBUF,
             pos_ids=pos_ids, sbm=sbm,
         )
     set_dma_name_scope(None)
-    if AR_SBUF:  # the SBUF all-reduce loads the private-HBM attention output directly
+    if ATTN_OUT_SBUF:  # a_rank is SBUF [B, H]: reduce it in place, store the sum once
+        assert tuple(a_rank.shape) == (B, H), a_rank.shape
+        a_sb = nl.ndarray((B, H), dtype=a_rank.dtype, buffer=nl.sbuf, name=f"a_L{i}_sb_out")
+        ncc.all_reduce(srcs=[a_rank], dsts=[a_sb], replica_group=replica_group, op=nl.add)
+        a_total = nl.ndarray((B, H), dtype=a_rank.dtype, buffer=nl.hbm, name=f"a_L{i}")
+        nisa.dma_copy(dst=a_total, src=a_sb)
+    elif AR_SBUF:  # the SBUF all-reduce loads the private-HBM attention output directly
         a_total = _tp_all_reduce(a_rank.reshape((B, H)), replica_group, f"a_L{i}")
     else:
         a_priv = nl.ndarray((B, H), dtype=h.dtype, buffer=nl.hbm, name=f"a_priv_L{i}")
@@ -382,8 +415,10 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
         mo, h1 = M.mlp(
             a_total.reshape((B, 1, H)), w_gate[i], w_up[i], w_down[i], ln2[i],
             fused_add_tensor=hp.reshape((B, 1, H)), store_fused_add_result=True,
-            normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm,
+            normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm, store_output_in_sbuf=MLP_OUT_SBUF,
         )
+    if MLP_OUT_SBUF:
+        return _mlp_sbuf_all_reduce_residual(mo, h1, replica_group, i)
     if AR_SBUF:
         mo_total = (_tp_all_reduce_sbuf(mo.reshape((B, H)), replica_group, f"mo_L{i}", keep_sbuf=True) if RESID_SBUF
                     else _tp_all_reduce(mo.reshape((B, H)), replica_group, f"mo_L{i}"))

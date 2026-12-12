@@ -7,6 +7,7 @@ Reports:
 * Floors: every "<n> ms" next to the word "floor" in the docs matches a factory floor
   (``entitle`` at the campaign config or a ``--config hardware:tp``) within 1%.
 * Unmerged work: commits on other local branches and worktrees that HEAD does not contain.
+* Stop rule (warning, does not fail): the last TACTICS entries in a row that were not kept.
 Exit code 1 when any check fails.
 """
 from __future__ import annotations
@@ -101,6 +102,9 @@ def main(argv=None):
         print("FAIL", e)
     for p in pending:
         print("UNMERGED", p)
+    stop = tactics.stop_message(a.campaign)
+    if stop:
+        print("WARN", stop)
     if not errs and not pending:
         print("audit: ok")
     return 1 if errs or pending else 0

@@ -51,6 +51,23 @@ def reference(camp, mcfg, path, prompts_ids, n):
     return outs
 
 
+def reference_hf(path, prompts_ids, n):
+    """Greedy continuations from HuggingFace in fp32 on CPU (torch): much faster than the NumPy CPU executor, so
+    GOAL's 2,048 forced positions (--tokens 512 on the 4 prompts) are practical. Same oracle family as
+    tests/test_qwen3_equivalence.py, which checks the CPU executor against HF."""
+    import torch
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(path, torch_dtype=torch.float32)
+    m.eval()
+    outs = []
+    with torch.no_grad():
+        for ids in prompts_ids:
+            g = m.generate(torch.tensor([ids]), max_new_tokens=n, min_new_tokens=n, do_sample=False,
+                           attention_mask=torch.ones(1, len(ids), dtype=torch.long))
+            outs.append(g[0, len(ids):].tolist())
+    return outs
+
+
 def engine_tokens(url, prompts_ids, n):
     outs = []
     for ids in prompts_ids:
@@ -69,15 +86,41 @@ def forced_tokens(url, prompts_ids, ref):
     return outs
 
 
+def fp32_gaps(path, prompts_ids, ref, got, miss):
+    """HF fp32 logits at each forced miss: one forward per prompt over prompt + reference continuation."""
+    import torch
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(path, torch_dtype=torch.float32)
+    m.eval()
+    out = {}
+    for p, ids, r, g in zip(PROMPTS, prompts_ids, ref, got):
+        ks = [k for q, k in miss if q == p]
+        if not ks:
+            continue
+        with torch.no_grad():
+            lg = m(torch.tensor([ids + r])).logits[0]
+        for k in ks:
+            row = lg[len(ids) + k - 1]
+            top2 = torch.topk(row, 2).values
+            out[(p, k)] = (f": fp32 logit ref token {row[r[k]]:.3f}, engine token {row[g[k]]:.3f} "
+                           f"(gap {row[r[k]] - row[g[k]]:.3f}); fp32 top-1/top-2 gap {top2[0] - top2[1]:.3f}")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--campaign", required=True)
     ap.add_argument("--url", required=True, help="the engine under test (usmith-serve)")
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--min-top1", type=float, default=0.99)
+    ap.add_argument("--ref", choices=["cpu", "hf"], default="cpu",
+                    help="reference: the campaign programs on the NumPy CPU executor, or HF fp32 (torch)")
     ap.add_argument("--ref-cache", help="JSON file for the reference tokens: read if present, else written")
     ap.add_argument("--model-path", help="HF snapshot (default: campaign.yaml model_path)")
     ap.add_argument("--forced", action="store_true", help="teacher-forced per-position agreement (see above)")
+    ap.add_argument("--fp32-gaps", action="store_true",
+                    help="with --forced: at each miss, print the HF fp32 logits of the reference and engine tokens "
+                         "(needs torch + transformers), so a near-tie is measured, not assumed")
     a = ap.parse_args()
     camp = load(a.campaign)
     path = a.model_path or camp.cfg["model_path"]
@@ -87,19 +130,21 @@ def main():
     tok = Tokenizer.from_file(f"{path}/tokenizer.json")
     ids = [tok.encode(p).ids for p in PROMPTS]
     cache = Path(a.ref_cache) if a.ref_cache else None
-    key = {"prompts": ids, "tokens": a.tokens}
+    key = {"prompts": ids, "tokens": a.tokens, **({"ref": "hf"} if a.ref == "hf" else {})}
     if cache and cache.exists() and json.loads(cache.read_text())["key"] == key:
         ref = json.loads(cache.read_text())["ref"]
     else:
-        ref = reference(camp, mcfg, path, ids, a.tokens)
+        ref = (reference_hf(path, ids, a.tokens) if a.ref == "hf"
+               else reference(camp, mcfg, path, ids, a.tokens))
         if cache:
             cache.write_text(json.dumps({"key": key, "ref": ref}))
     if a.forced:
         got = forced_tokens(a.url, ids, ref)
         miss = [(p, k) for p, r, g in zip(PROMPTS, ref, got) for k, (x, y) in enumerate(zip(r, g)) if x != y]
         agree = 1 - len(miss) / sum(len(r) for r in ref)
+        gaps = fp32_gaps(path, ids, ref, got, miss) if a.fp32_gaps else {}
         for p, k in miss:
-            print(f"{p[:40]!r}: position {k} differs")
+            print(f"{p[:40]!r}: position {k} differs{gaps.get((p, k), '')}")
         print(f"teacher-forced top-1 agreement {agree:.4f} ({len(miss)} of {sum(len(r) for r in ref)} positions differ)")
         sys.exit(0 if agree >= a.min_top1 else 1)
     got = engine_tokens(a.url, ids, a.tokens)

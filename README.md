@@ -17,85 +17,31 @@ sglang-neuron (`campaigns/qwen3-8b-latency/GOAL.md`).
 
 ## Status
 
-Qwen3-8B bf16, batch 1, one trn2.3xlarge, LNC1. The whole forward pass runs on device, served by the
+Qwen3-8B bf16 on one trn2.3xlarge. The whole forward pass runs on device, served by the
 Rust engine over its OpenAI-compatible API. Raw results: `campaigns/qwen3-8b-latency/bench/`; details,
 correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; everything tried: `TACTICS.md`.
 
-### Decode (one token)
-
-| config | NEFFs per token | step time | floor (`usmith entitle`) |
-|---|---|---|---|
-| TP8, 8 cores, whole step in one NEFF, vocab-sharded head, SBUF all-reduce and residual, 4096-token context | 1 | 8.87 ms | 2.98 ms |
-| TP8, 8 cores, whole step in one NEFF, vocab-sharded head, SBUF all-reduce, 4096-token context | 1 | 9.19 ms | 2.98 ms |
-| TP8, 8 cores, whole step in one NEFF, vocab-sharded head, 4096-token context | 1 | 9.43 ms | 2.98 ms |
-| TP8, 8 cores, 36 layers in one NEFF, vocab-sharded head, 4096-token context | 3 | 10.3 ms | 2.98 ms |
-| TP8, 8 cores, same with every rank reading the full lm_head | 3 | 13.8 ms | 2.98 ms |
-| TP4, 4 cores, 36 layers in one NEFF, 4096-token context | 3 | 18.8 ms | 5.93 ms |
-| TP4, 4 cores, 36 layers in one NEFF, 2048-token context | 3 | 18.3 ms | 5.93 ms |
-| TP1, 1 core, 36 layers in one NEFF | 3 | 42.2 ms | 23.8 ms |
-| TP1, 1 core, one NEFF per attention / MLP | 74 | 49.6 ms | 23.8 ms |
-
-### Prefill (one NEFF per bucket)
-
-| prompt bucket | TP4, 4 cores | TP8, 8 cores |
-|---|---|---|
-| 256 tokens | 25.7 ms | |
-| 1024 tokens | 88.9 ms | |
-| 3584 tokens | 366.6 ms | 214.7 ms |
-
-256 and 1024: kernel time, median of 10. 3584: server step p50 during the benchmark (35 and 46 steps).
-
-### End to end (`usmith bench`, ISL 1024 / OSL 512, concurrency 1)
-
-| config | interactivity p90 | time per token | TTFT p90 | runs |
+| workload (ISL / OSL, concurrency) | time per output token | TTFT p90 | output tok/s (all users) | runs |
 |---|---|---|---|---|
-| TP8, 8 cores, one NEFF per step, layer glue in SBUF | 112.4 tok/s (110.0 to 112.4) | 8.87 ms | 0.065 s | 3 (300 s each, 65 to 66 requests) |
-| TP8, 8 cores, one NEFF per step | 108.0 tok/s (107.3 to 108.2) | 9.21 ms | 0.066 s | 3 (300 s each, 63 requests each) |
-| TP4, 4 cores | 54.3 tok/s | 18.4 ms | 0.106 s | 1 (304 s, 32 requests) |
-| TP1, 1 core (prefill one token per step) | 22.8 tok/s | 43.9 ms | 44.9 s | 2 |
+| 1024 / 512, c=1 | 8.04 ms (124 tok/s) | 0.065 s | 123 | 1 |
+| 1024 / 512, c=8, continuous batching | 10.8 ms (92.2 tok/s per user) | 0.150 s | 719 | 1 |
+| 3500 / 512, c=1 | 9.19 ms (108 tok/s) | 0.215 s | 108 | 1 |
 
-### Concurrency (TP8, LNC1, decode batch 8, OSL 512)
+Config: TP8 at LNC1 (all 8 physical cores of a trn2.3xlarge), the whole decode step in one NEFF, 4096-token
+context, with a second decode NEFF that reads only the first 2048 positions of the KV cache while every row fits. At c=8, prefill runs in 256-token chunks inside the same step as the running decodes, and new
+requests join as slots free; a lone prompt of up to 1024 tokens prefills in one step. Every run is a ~300 s `usmith bench` run (`campaigns/qwen3-8b-latency/bench/`).
 
-| concurrency | ISL | interactivity p90 | output tok/s (all users) | TTFT p50 / p90 |
-|---|---|---|---|---|
-| 8 | 1024 | 56.0 tok/s | 445.5 | 0.29 / 0.51 s |
-| 8 | 3500 | 50.3 tok/s | 394.8 | 0.96 / 1.70 s |
-| 1 | 1024 | 59.0 tok/s | 58.7 | 0.065 s |
+Measured on the previous build (T033) with vLLM's own client (`vllm bench serve`, random 1024 in / 256 out, 2 runs each): median TPOT
+8.68 ms and median TTFT 69 ms at c=1, 12.3 ms and 150 ms at c=8, 605 tok/s (`bench/vllmbench/tp8_dc_*`).
+vLLM PR #64979 reports 6.01 ms (c=1) and 6.40 ms (c=8) median TPOT on one H200 at the same lengths (stock
+vLLM nightly, bf16).
 
-Decode step at batch 8: 16.9 ms (13.8 ms at batch 1). Batched greedy text equals one-at-a-time text for 8
-prompts; recall passes at 1008 and 3492 tokens. One ~300 s run each (`bench/tp8_b8_*.jsonl`). TTFT at
-concurrency 8 includes queueing: prefills run one request at a time and pause decode (no chunked prefill yet).
+For reference, vllm-neuron 0.24 (TP4, LNC2, 8 physical cores, older SDK) at 3500 / 512, c=1: 70.9 ms per
+output token p50, TTFT p50 242 ms.
 
-### 3500 input tokens, concurrency 1
-
-| engine | config | time per output token p50 | TTFT p50 |
-|---|---|---|---|
-| vllm-neuron 0.24 | TP4, LNC2 (8 physical cores), older SDK | 70.9 ms | 242 ms |
-| usmith | TP8, LNC1 (8 physical cores), 4096-token context, one NEFF per step, SBUF all-reduce, OSL 512 | 9.19 ms (108.2 tok/s) | 215 ms |
-| usmith | TP8, LNC1, one NEFF per step | 9.43 ms (105.8 tok/s) | 215 ms |
-| usmith | TP8, LNC1, same with three NEFFs per step | 10.3 ms (96.7 tok/s) | 215 ms |
-| usmith | TP8, LNC1, same with the replicated head | 13.8 ms (72.3 tok/s) | 216 ms |
-| usmith | TP4, LNC1 (4 physical cores), 4096-token context, OSL 512 | 18.8 ms (53.1 tok/s) | 368 ms |
-
-usmith rows: one ~300 s `usmith bench` run each (SBUF all-reduce: 61 requests,
-`bench/tp8_arsbuf_lnc1_ctx4096_isl3500_osl512.jsonl`; one NEFF per step: 60,
-`bench/tp8_fused_lnc1_ctx4096_isl3500_osl512.jsonl`; three NEFFs: 55,
-`bench/tp8_headtp_lnc1_ctx4096_isl3500_osl512.jsonl`; TP8: 42; TP4: 31;
-`bench/tp{8,4}_lnc1_ctx4096_isl3500_osl512.jsonl`). On both, a recall prompt returns a word planted at
-the start at 2007, 3006 and 3492 tokens, and TP8 layers match NumPy on every rank (STATUS).
-
-### Where the TP8 decode step goes (device profile, B=1)
-
-| part | before | now | floor |
-|---|---|---|---|
-| head (final norm, lm_head, argmax) | 4.58 ms | 1.05 ms | 0.36 ms (155 MB per rank) |
-| NEFF launches per step | 3 | 1 | |
-| one decoder layer (x36) | 265 us | 265 us | 116 us (50.5 MB per rank) |
-
-Each layer is DMA-bound: 87 us with DMA idle (the first all-reduce alone takes 44.7 us), 61 us of DMA below
-peak bandwidth. Bounds from `neuron-explorer` profiles (TACTICS T022).
-
-Not done yet: TP8 prefill buckets below 3584, chunked prefill past one bucket, and the per-layer gaps above.
+Decode step floor at TP8, B=1: 6.18 ms (`usmith entitle`; 1.92 GB of weights per core at 311 GB/s, the
+bandwidth measured with all 8 cores copying at once). Measured: 8.04 ms server step p50 (1.30x the floor). History of every change and
+its numbers: `campaigns/qwen3-8b-latency/CHANGELOG.md`.
 
 ## How a decode step runs on device
 
@@ -175,7 +121,7 @@ success criteria.
 | Entitlement (implicit in the paper) | `usmith entitle`: ideal floor vs as-written floor vs measured, per kernel, step, deployment | in use |
 | Static graph IR, verifier, memory planner | `usmith/graph/`: derived data edges, explicit schedule edges (NKI `with_schedule`), verifier, planner | CPU only |
 | Kernels written from source | NKI kernels; on device today, nkilib kernels composed in `engines/qwen3_8b/kernels/step.py` | in use |
-| One CUDA graph per step | one NEFF per step; today 3 NEFFs per token (prep, all layers, head) | partly |
+| One CUDA graph per step | one NEFF per step (embedding, all layers, head) | in use |
 | Communication inside compute kernels | in-kernel collectives for TP | not yet |
 | Benchmark and Pareto frontier vs tuned baselines | `usmith bench`, `usmith pareto` | engine only, no baselines yet |
 

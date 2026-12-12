@@ -46,8 +46,21 @@ kernel it was meant to replace (campaign TACTICS). Steps:
 4. Measure the kernel and the step. Keep the change only if both improve. Log it in TACTICS with the
    loss it removed and the numbers. Repeat from step 1.
 
+Look for options that already remove the loss before writing code. HBM round trips between composed
+kernels (one kernel stores to HBM, the next reloads the same tile) often have an output-in-SBUF option
+(`store_output_in_sbuf`, `out_in_sb`): keeping the MLP's all-reduce input in SBUF saved 1.6% (B=1) and 2.0% (B=8)
+of a decode step. Trace-time patches (monkeypatching a library function, swapping buffer kinds) are a sign the kernel
+should be vendored: a vendored source edit is visible, testable and diffable; a patch is not.
+
 Arguments and flags come first because they are cheap. When two of them on a node are dropped or
 inconclusive, or the loss is something they cannot reach, go to the vendored copy.
+
+## Engine contract for fast iteration
+
+* A short-step build: the decode step NEFF with N layers instead of all, at the same per-rank shapes,
+  selected at compile time (one knob, documented in the engine's NOTES). It is not servable; it exists so
+  that a kernel change is timed and profiled in about a minute (LOOP.md step 1).
+* A per-rank 1-layer device runner against NumPy for every decode batch size the server runs.
 
 ## Calling convention (needed by `usmith lower`)
 

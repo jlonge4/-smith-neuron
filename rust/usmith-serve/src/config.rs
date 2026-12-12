@@ -27,6 +27,19 @@ pub struct ModelInfo {
     /// also emit <|endoftext|>; generation stops on any of them).
     #[serde(default, deserialize_with = "eos_ids")]
     pub eos_id: Vec<i32>,
+    /// Prefill programs take back-padded chunks that attend to the cached prefix (chunked prefill).
+    #[serde(default)]
+    pub prefill_back_pad: bool,
+    /// Chunk rows of the mixed:B program (continuous batching), if the manifest has one.
+    #[serde(default)]
+    pub mixed_chunk: Option<usize>,
+    /// Chunked prefill buckets -> the largest cached prefix (prior positions) any variant of that bucket
+    /// can attend to. A bucket that is absent attends to no prefix: it only runs chunks that start at 0.
+    #[serde(default)]
+    pub prefill_prior: std::collections::HashMap<usize, usize>,
+    /// Largest cached prefix any mixed program variant can attend to (None: no mixed program).
+    #[serde(default)]
+    pub mixed_prior: Option<usize>,
 }
 
 pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {

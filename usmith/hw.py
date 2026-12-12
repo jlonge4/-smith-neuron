@@ -33,6 +33,9 @@ class Roof:
             raise ValueError("roof value must be positive")
 
 
+ROOF_ABOVE_SPEC = "WARNING: above the per-core spec share; re-measure with every core loaded at once."
+
+
 @dataclass(frozen=True)
 class Hardware:
     """Roofs for ONE logical NeuronCore."""
@@ -72,7 +75,13 @@ class Hardware:
         note = data.get("note", f"measured ({Path(path).name})")
         hw = self
         if "hbm_bw" in data:
-            hw = replace(hw, hbm_bw=Roof(float(data["hbm_bw"]), "measured", note))
+            bw = float(data["hbm_bw"])
+            n = note
+            if self.hbm_bw.source == "spec" and bw > 1.2 * self.hbm_bw.value:
+                # A per-core roof above the per-core share of the chip spec was measured with idle neighbours:
+                # every core of a TP deployment loads HBM at once, so the floor would be too optimistic.
+                n = f"{ROOF_ABOVE_SPEC} {note}"
+            hw = replace(hw, hbm_bw=Roof(bw, "measured", n))
         if "te_peak" in data:
             te = dict(hw.te_peak)
             for dt, v in data["te_peak"].items():
@@ -92,6 +101,8 @@ class Hardware:
         for dt, r in self.te_peak.items():
             lines.append(f"  P[{dt}] = {r.value/1e12:.2f} TFLOP/s ({r.source}) ridge={self.ridge(dt):.0f}")
         lines.append(f"  BW = {self.hbm_bw.value/1e9:.1f} GB/s ({self.hbm_bw.source})")
+        if self.hbm_bw.note.startswith(ROOF_ABOVE_SPEC):
+            lines.append(f"  {ROOF_ABOVE_SPEC}")
         if self.link_bw:
             lines.append(f"  link = {self.link_bw.value/1e9:.0f} GB/s ({self.link_bw.source})")
         return "\n".join(lines)

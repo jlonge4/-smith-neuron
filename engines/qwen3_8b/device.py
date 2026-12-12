@@ -59,8 +59,19 @@ FUSED_STEP = HEAD_TP and os.environ.get("USMITH_FUSED_STEP", "1") == "1"
 CTX_TP4 = int(os.environ.get("USMITH_TP4_CONTEXT", "2048"))
 PAGE_TP4 = 16
 MAX_PAGES_TP4 = CTX_TP4 // PAGE_TP4
-NUM_PAGES_TP4 = max(2, B) * MAX_PAGES_TP4 + 1  # max(2, B) full-length sequences
+# Full-length sequences the KV cache holds (USMITH_KV_SEQS, default max(2, B)). Decode NEFFs of different B share
+# one cache when they are compiled with the same value (see add_decode_step_tp).
+KV_SEQS_TP4 = int(os.environ.get("USMITH_KV_SEQS", str(max(2, B))))
+NUM_PAGES_TP4 = KV_SEQS_TP4 * MAX_PAGES_TP4 + 1
 MAX_POS_TP4 = CTX_TP4
+# Decode NEFFs walk DECODE_PAGES_TP4 pages of each row's block table: a shorter-context variant
+# (USMITH_DECODE_CTX < context) reads less KV per step and shares the same caches (see add_decode_ctx_variants).
+DECODE_CTX_TP4 = int(os.environ.get("USMITH_DECODE_CTX", str(CTX_TP4)))
+assert DECODE_CTX_TP4 % PAGE_TP4 == 0 and DECODE_CTX_TP4 <= CTX_TP4, "USMITH_DECODE_CTX: page multiple <= context"
+DECODE_PAGES_TP4 = DECODE_CTX_TP4 // PAGE_TP4
+# USMITH_STEP_LAYERS < 36 compiles a short step_tp (same per-rank shapes) for isolated kernel timing; not servable.
+STEP_LAYERS = int(os.environ.get("USMITH_STEP_LAYERS", str(LAYERS)))
+assert 1 <= STEP_LAYERS <= LAYERS, "USMITH_STEP_LAYERS: 1..36"
 
 
 def bf16():
@@ -153,11 +164,135 @@ def example_args_step_tp(n_layers=LAYERS):
             *example_args("head_tp", MAX_POS_TP4)[1:]]
 
 
-def calls_step_tp():
+def calls_step_tp(neff="step_tp", extra_bind=None):
     """One call per decode step: the fused step_tp NEFF."""
-    return [{"neff": "step_tp", "ranks": TP4, "bind": {
+    return [{"neff": neff, "ranks": TP4, "bind": {
         "pos_ids": "positions_f32", "block_tables": "block_tables_hm", "output_0": "next_tokens",
-        **{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")}}}]
+        **{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")}, **(extra_bind or {})}}]
+
+
+def _add_rank_resident(m: dict, out: Path, name: str, make, dt: str):
+    """Write a small per-rank resident weight (make(rank) -> array) next to the manifest and list it."""
+    files = []
+    for r in range(m["tp"]):
+        a = make(r)
+        a.tofile(out / f"rank{r}" / f"{name}.bin")
+        files.append(f"rank{r}/{name}.bin")
+    m["resident"] = [x for x in m["resident"] if x["name"] != name] + [
+        {"name": name, "kind": "weight", "shape": list(a.shape), "dtype": dt, "bytes": a.nbytes, "files": files}]
+
+
+def add_mixed_tp4(manifest: dict, out, c: int) -> dict:
+    """Add the mixed:B program (kernels/mixed_tp: one back-padded C-row prefill chunk plus B decode rows per
+    step, NEFF neff/mixed_<c>/kernel.neff). The manifest must be a B-row build (its `mask` is [1, B, hq, 1]);
+    the head's [B + 1, 1] vocab_base is written as vocab_base_m."""
+    out, m = Path(out), dict(manifest)
+    vr = V // m["tp"]
+    _add_rank_resident(m, out, "vocab_base_m", lambda r: np.full((B + 1, 1), r * vr, np.float32), "fp32")
+    m["neffs"] = {**m["neffs"], f"mixed_{c}": f"neff/mixed_{c}/kernel.neff"}
+    bind = {**{f"{k}_{i}": f"l{i}.{k}" for i in range(LAYERS) for k in ("k_cache", "v_cache")},
+            "block_tables": "block_tables_hm", "vocab_base": "vocab_base_m", "output_0": "next_tokens"}
+    m["programs"] = {**m["programs"], f"mixed:{B}": {
+        "calls": [{"neff": f"mixed_{c}", "ranks": TP4, "bind": bind}],
+        "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4, "prior": prefill_prior(c, True), "chunk": c}}}
+    m["mixed_chunk"] = c
+    return m
+
+
+def add_prior_variants(manifest: dict, priors, prefill_neff="neff/prefill_{c}c_p{p}/kernel.neff",
+                       mixed_neff="neff/mixed_{c}_p{p}/kernel.neff") -> dict:
+    """For each chunked program (prefill:<c> with paged_kv.prior, mixed:<B>), add variants `<key>@p<p>` whose
+    NEFF gathers and attends over a p-position prefix buffer instead of the full context. The executor runs
+    the smallest variant whose buffer holds the chunk's start (staged::pick), so short prefixes pay less."""
+    m = dict(manifest)
+    progs, neffs = dict(m["programs"]), dict(m["neffs"])
+    for key, prog in m["programs"].items():
+        kv = prog.get("paged_kv") or {}
+        if "@" in key or not kv.get("prior"):
+            continue
+        phase = key.split(":")[0]
+        c = kv.get("chunk") or int(key.split(":")[1])
+        for p in priors:
+            if p >= kv["prior"]:
+                continue
+            nk = f"{prog['calls'][0]['neff']}_p{p}"
+            neffs[nk] = (mixed_neff if phase == "mixed" else prefill_neff).format(c=c, p=p)
+            progs[f"{key}@p{p}"] = {**prog, "calls": [{**prog["calls"][0], "neff": nk}],
+                                    "paged_kv": {**kv, "prior": p}}
+    m["programs"], m["neffs"] = progs, neffs
+    return m
+
+
+def compile_mixed_tp4(out_dir, c, n_layers=LAYERS, tp=TP4, prior=None):
+    """Compile the mixed NEFF (C chunk rows + B decode rows) into out_dir (NKI_ARTIFACTS_DIR must be out_dir).
+    `prior` overrides the prefix-buffer size (see add_prior_variants)."""
+    import importlib.util
+
+    import nki
+
+    from .kernels import mixed_tp as X
+    prior = prefill_prior(c, True) if prior is None else prior
+    src = Path(out_dir) / "mixed_kernel.py"
+    src.write_text(X.mixed_source(c, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior))
+    spec = importlib.util.spec_from_file_location(f"qwen3_mixed_{c}_kernel", src)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {src}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    args = X.example_args(c, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior)
+    try:
+        getattr(nki, "multi_rank_execute")(mod.mixed, world_size=tp,  # noqa: B009
+                                           per_rank_inputs=[(args, {}) for _ in range(tp)])
+    except ImportError as e:
+        if not (Path(out_dir) / "kernel.neff").exists():
+            raise
+        print(f"compiled mixed_{c} ({e.__cause__ or e})")
+
+
+def add_decode_step_tp(manifest: dict, out, b: int, neff_rel: str) -> dict:
+    """Add a decode:b program running another fused step NEFF (compiled with USMITH_DECODE_B=b and the
+    manifest's USMITH_KV_SEQS, so it shares the resident KV caches and weights). Its B-shaped residents
+    (mask [1, b, hq, 1], vocab_base [b, 1]) are written as mask_b<b> / vocab_base_b<b>. b = 1 also routes
+    one-token prefill through it (prefill:1)."""
+    out, m = Path(out), dict(manifest)
+    vr = V // m["tp"]
+    _add_rank_resident(m, out, f"mask_b{b}", lambda r: np.ones((1, b, HQ_PER_RANK, 1), np.uint8), "uint8")
+    _add_rank_resident(m, out, f"vocab_base_b{b}", lambda r: np.full((b, 1), r * vr, np.float32), "fp32")
+    key = f"step_tp_b{b}"
+    m["neffs"] = {**m["neffs"], key: neff_rel}
+    progs = dict(m["programs"])
+    progs[f"decode:{b}"] = {"calls": calls_step_tp(key, {"mask": f"mask_b{b}", "vocab_base": f"vocab_base_b{b}"}),
+                            "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}}
+    if b == 1:
+        progs["prefill:1"] = {"same_as": "decode:1"}
+        m["prefill_buckets"] = sorted({1, *m["prefill_buckets"]})
+    m["programs"] = progs
+    m["decode_buckets"] = sorted({b, *m["decode_buckets"]})
+    return m
+
+
+def add_decode_ctx_variants(manifest: dict, ctxs, neff_dir_fmt="{dir}_c{ctx}") -> dict:
+    """For each decode:<b> program, add `decode:<b>@c<ctx>` running a NEFF compiled with USMITH_DECODE_CTX=ctx
+    (in the directory `neff_dir_fmt`, e.g. neff/step_tp_c2048/kernel.neff). It walks only the first ctx / page
+    block-table pages of each row, so it reads ctx / context of the KV; the executor runs the smallest
+    variant whose context exceeds every row's position (staged::PagedKv::fits)."""
+    m = dict(manifest)
+    progs, neffs = dict(m["programs"]), dict(m["neffs"])
+    for key, prog in m["programs"].items():
+        if not key.startswith("decode:") or "@" in key or "calls" not in prog:
+            continue
+        for ctx in ctxs:
+            if ctx >= CTX_TP4 or ctx % PAGE_TP4:
+                continue
+            calls = []
+            for c in prog["calls"]:
+                nk = f"{c['neff']}_c{ctx}"
+                path = Path(neffs[c["neff"]])
+                neffs[nk] = str(Path(neff_dir_fmt.format(dir=path.parent, ctx=ctx)) / path.name)
+                calls.append({**c, "neff": nk})
+            progs[f"{key}@c{ctx}"] = {**prog, "calls": calls, "paged_kv": {**prog["paged_kv"], "ctx": ctx}}
+    m["programs"], m["neffs"] = progs, neffs
+    return m
 
 
 def example_args_tp4():
@@ -169,7 +304,7 @@ def example_args_tp4():
         z((B, 1), np.float32),                                      # pos_ids
         z((D // 2, B), bt),                                         # cos
         z((D // 2, B), bt),                                         # sin
-        z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables (per-rank, 2 KV heads)
+        z((B, HKV_PER_RANK, DECODE_PAGES_TP4), np.int32),           # block_tables (per-rank, 2 KV heads)
         z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
         z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows (2 KV heads per rank)
         # stacked layer weights (per-rank shapes):
@@ -195,7 +330,7 @@ def example_args_tp4_1L():
         z((B, 1), np.float32),                                      # pos_ids
         z((D // 2, B), bt),                                         # cos
         z((D // 2, B), bt),                                         # sin
-        z((B, HKV_PER_RANK, MAX_PAGES_TP4), np.int32),              # block_tables
+        z((B, HKV_PER_RANK, DECODE_PAGES_TP4), np.int32),           # block_tables
         z((1, B, HQ_PER_RANK, 1), np.uint8),                        # mask
         z((B * HKV_PER_RANK, 1), np.uint32),                        # kv_rows
         # single-layer weights (shape (1, ...) so ln1[0] etc. work):
@@ -305,7 +440,7 @@ def _kernel(part, out_dir):
         fn_name = "layers_tp4"
     elif part == "step_tp":
         src = Path(out_dir) / "step_tp_kernel.py"
-        src.write_text(step_source_tp(LAYERS))
+        src.write_text(step_source_tp(STEP_LAYERS))
         mod_name = "qwen3_step_tp_kernel"
         fn_name = "step_tp"
     elif part == "layers_tp4_1L":
@@ -346,7 +481,7 @@ def compile_part(part, out_dir, tp: int = 1):
             args_list = example_args_tp4_1L()
             args_tuple = tuple(args_list)
         elif part == "step_tp":
-            args_tuple = tuple(example_args_step_tp())
+            args_tuple = tuple(example_args_step_tp(STEP_LAYERS))
         else:
             args_tuple = tuple(example_args(part, MAX_POS_TP4))
         per_rank = [(args_tuple, {}) for _ in range(TP4)]
@@ -660,46 +795,63 @@ def build(model_path, out, reuse_neffs=False, mode="mega"):
 PREFILL_BUCKETS_TP4 = tuple(b for b in (256, 1024, 2048, 3584) if b < CTX_TP4) + (CTX_TP4,)
 
 
-def prefill_program_tp4(bucket):
+def prefill_prior(bucket, chunked):
+    """Prior positions a chunked prefill NEFF gathers: the rest of the context (0 = prefix-0 chunks)."""
+    return CTX_TP4 - bucket if chunked else 0
+
+
+def prefill_program_tp4(bucket, chunked=False):
     """Manifest program for one TP4 prefill bucket: a single NEFF (embed, 36 layers, last-row head) that
-    writes the same resident KV caches as decode and returns the next token."""
+    writes the same resident KV caches as decode and returns the next token. `chunked`: the NEFF attends to
+    the sequence's cached prefix (paged_kv.prior positions) and expects back-padded chunks."""
+    kv = {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}
+    if chunked:
+        kv["prior"] = prefill_prior(bucket, True)
     return {"calls": [{"neff": f"prefill_{bucket}", "ranks": TP4,
                        "bind": {**{f"{c}_{i}": f"l{i}.{c}" for i in range(LAYERS) for c in ("k_cache", "v_cache")},
                                 "output_0": "next_tokens"}}],
-            "paged_kv": {"heads": HKV_PER_RANK, "page_size": PAGE_TP4}}
+            "paged_kv": kv}
 
 
-def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4) -> dict:
+def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4, chunked=False) -> dict:
     """Point the manifest's prefill buckets at the prefill NEFFs (neff/prefill_<C>/kernel.neff). Decode
-    programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF."""
+    programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF.
+    `chunked`: every bucket is a chunked NEFF; the engine back-pads and splits long prompts into chunks."""
+    if chunked:  # a chunk as long as the context has no prefix buffer (and no last_row input): drop it
+        buckets = tuple(b for b in buckets if prefill_prior(b, True) > 0)
+        assert buckets, "chunked prefill needs a bucket shorter than the context"
     m = dict(manifest)
     m["neffs"] = {**m["neffs"], **{f"prefill_{b}": f"neff/prefill_{b}/kernel.neff" for b in buckets}}
     # prefill:1 (one token through the decode NEFF) only exists with a B=1 decode program: a B-row decode
     # NEFF cannot take B tokens of one prompt (each row writes its K/V during the step the next row reads).
     one = "decode:1" in m["programs"]
     progs = {k: v for k, v in m["programs"].items() if not k.startswith("prefill:") or (k == "prefill:1" and one)}
-    progs.update({f"prefill:{b}": prefill_program_tp4(b) for b in buckets})
+    progs.update({f"prefill:{b}": prefill_program_tp4(b, chunked) for b in buckets})
     m["programs"] = progs
     m["prefill_buckets"] = sorted({*([1] if one else []), *buckets})
+    m["prefill_back_pad"] = chunked
     return m
 
 
-def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS, tp=TP4):
+def compile_prefill_tp4(out_dir, bucket, n_layers=LAYERS, tp=TP4, chunked=False, prior=None):
     """Compile the prefill NEFF for one bucket into out_dir (NKI_ARTIFACTS_DIR must be out_dir). `tp` and
-    `n_layers` other than 4 and 36 are for device checks (TP8, one layer against NumPy)."""
+    `n_layers` other than 4 and 36 are for device checks (TP8, one layer against NumPy). `chunked`: attend to
+    the cached prefix (see prefill_prior); `prior` overrides the prefix-buffer size (a variant for short
+    prefixes, see add_prior_variants)."""
+    prior = prefill_prior(bucket, chunked) if prior is None else prior
     import importlib.util
 
     import nki
 
     from .kernels import prefill_tp4 as P
     src = Path(out_dir) / "prefill_kernel.py"
-    src.write_text(P.prefill_source(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4))
+    src.write_text(P.prefill_source(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior))
     spec = importlib.util.spec_from_file_location(f"qwen3_prefill_{bucket}_kernel", src)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {src}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    args = P.example_args(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4)
+    args = P.example_args(bucket, n_layers, tp, V, NUM_PAGES_TP4, MAX_POS_TP4, prior)
     try:
         getattr(nki, "multi_rank_execute")(mod.prefill, world_size=tp,  # noqa: B009
                                            per_rank_inputs=[(args, {}) for _ in range(tp)])
@@ -734,14 +886,39 @@ def main(argv=None):
     pc.add_argument("out")
     pc.add_argument("--tp", type=int, default=TP4)
     pc.add_argument("--layers", type=int, default=LAYERS)
+    pc.add_argument("--chunked", action="store_true", help="attend to the cached prefix (back-padded chunks)")
+    pc.add_argument("--prior", type=int, help="prefix-buffer size (default: context - bucket)")
     pm = sub.add_parser("add-prefill-tp4", help="add prefill programs to an existing TP4 manifest")
     pm.add_argument("manifest")
+    pm.add_argument("--buckets", type=int, nargs="+", default=list(PREFILL_BUCKETS_TP4))
+    pm.add_argument("--chunked", action="store_true")
+    cm = sub.add_parser("compile-mixed-tp4")
+    cm.add_argument("chunk", type=int)
+    cm.add_argument("out")
+    cm.add_argument("--tp", type=int, default=TP4)
+    cm.add_argument("--layers", type=int, default=LAYERS)
+    cm.add_argument("--prior", type=int, help="prefix-buffer size (default: context - chunk)")
+    am = sub.add_parser("add-mixed-tp4", help="add the mixed:B program to a B-row manifest")
+    am.add_argument("manifest")
+    am.add_argument("chunk", type=int)
+    pd = sub.add_parser("add-decode-step-tp", help="add a decode:B fused step sharing the manifest's caches")
+    pd.add_argument("manifest")
+    pd.add_argument("b", type=int)
+    pd.add_argument("neff", help="NEFF path relative to the manifest")
     a = ap.parse_args(argv)
     if a.cmd == "compile-prefill-tp4":
-        compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp)
+        compile_prefill_tp4(a.out, a.bucket, a.layers, a.tp, a.chunked, a.prior)
     elif a.cmd == "add-prefill-tp4":
         mp = Path(a.manifest)
-        mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text())), indent=1))
+        mp.write_text(json.dumps(add_prefill_tp4(json.loads(mp.read_text()), tuple(a.buckets), a.chunked), indent=1))
+    elif a.cmd == "compile-mixed-tp4":
+        compile_mixed_tp4(a.out, a.chunk, a.layers, a.tp, a.prior)
+    elif a.cmd == "add-mixed-tp4":
+        mp = Path(a.manifest)
+        mp.write_text(json.dumps(add_mixed_tp4(json.loads(mp.read_text()), mp.parent, a.chunk), indent=1))
+    elif a.cmd == "add-decode-step-tp":
+        mp = Path(a.manifest)
+        mp.write_text(json.dumps(add_decode_step_tp(json.loads(mp.read_text()), mp.parent, a.b, a.neff), indent=1))
     elif a.cmd == "compile":
         compile_part(a.part, a.out, tp=a.tp)
     elif a.cmd == "build-tp4":

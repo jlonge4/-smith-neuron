@@ -102,3 +102,14 @@ def test_lease_memory_budget(tmp_path, monkeypatch):
     lease.acquire("build", "", mem_gb=25, path=f, shm_gb=20)
     lease.release("export", path=f)
     lease.acquire("build2", "", mem_gb=40, path=f, shm_gb=20)
+
+
+def test_stop_rule_after_three_unkept(tmp_path):
+    tactics.add(tmp_path, direction="a", category="kernel", outcome="kept", before=2.0, after=1.0)
+    for d in ("b", "c"):
+        tactics.add(tmp_path, direction=d, category="kernel", outcome="dropped")
+    assert tactics.stop_message(tmp_path) is None
+    tactics.add(tmp_path, direction="d", category="kernel", outcome="inconclusive")
+    assert tactics.unkept_streak(tmp_path) == 3 and "STOP RULE" in tactics.stop_message(tmp_path)
+    tactics.add(tmp_path, direction="e", category="kernel", outcome="kept", before=2.0, after=1.0)
+    assert tactics.stop_message(tmp_path) is None

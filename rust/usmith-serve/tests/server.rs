@@ -20,6 +20,11 @@ impl Executor for Counter {
         Ok(match phase {
             Phase::Prefill => vec![i.positions[bucket - 1] + 1],
             Phase::Decode => i.positions.iter().map(|p| p + 1).collect(),
+            Phase::Mixed => {
+                let c = i.tokens.len() - bucket;
+                let last = (i.seq_lens.unwrap()[0] - i.positions[0] - 1) as usize;
+                std::iter::once(last).chain(c..c + bucket).map(|k| i.positions[k] + 1).collect()
+            }
         })
     }
 }

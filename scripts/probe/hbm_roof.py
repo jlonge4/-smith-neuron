@@ -7,6 +7,10 @@ Two NEFFs over an N-byte bf16 tensor, run with examples/nrt_run:
 
   NKI_ARTIFACTS_DIR=DIR/copy   ROOF=copy   python hbm_roof.py DIR/io_copy
   NKI_ARTIFACTS_DIR=DIR/stream ROOF=stream python hbm_roof.py DIR/io_stream
+
+ROOF_COLS sets the tile width, so each partition row of a load is 2 * ROOF_COLS contiguous bytes (TP8 weight
+rows: wqkv 768 cols = 1.5 KB, w_gate / w_up 1536 = 3 KB): bandwidth against transfer size for the weight
+pre-tiling estimate.
 """
 
 import os
@@ -19,8 +23,9 @@ import nki.language as nl
 import numpy as np
 
 BF16 = ml_dtypes.bfloat16
-ROWS, COLS = 128, 4096
-TILES = int(os.environ.get("ROOF_TILES", "512"))  # 512 x 1 MiB = 512 MiB
+ROWS = 128
+COLS = int(os.environ.get("ROOF_COLS", "4096"))  # contiguous bytes per partition row = 2 * COLS
+TILES = int(os.environ.get("ROOF_TILES", str(512 * 4096 // COLS)))  # default 512 MiB whatever COLS is
 
 
 @nki.jit

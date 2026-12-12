@@ -22,6 +22,51 @@ def test_add_prefill_binds_resident_caches_and_next_token():
     assert p["paged_kv"] == {"heads": dev.HKV_PER_RANK, "page_size": dev.PAGE_TP4}
 
 
+def test_chunked_prefill_manifest():
+    m = dev.add_prefill_tp4(_decode_manifest(), buckets=(256,), chunked=True)
+    assert m["prefill_back_pad"] is True
+    assert m["programs"]["prefill:256"]["paged_kv"]["prior"] == dev.CTX_TP4 - 256
+    assert dev.add_prefill_tp4(_decode_manifest(), buckets=(256,))["prefill_back_pad"] is False
+
+
+def test_prior_variants_for_chunked_programs():
+    m = dev.add_prefill_tp4(_decode_manifest(), buckets=(256,), chunked=True)
+    m["programs"]["mixed:8"] = {"calls": [{"neff": "mixed_256", "ranks": 8, "bind": {}}],
+                                "paged_kv": {"heads": 1, "page_size": 16, "prior": dev.CTX_TP4 - 256, "chunk": 256}}
+    out = dev.add_prior_variants(m, (512, 1024, 1 << 20))
+    p = out["programs"]["prefill:256@p512"]
+    assert p["paged_kv"]["prior"] == 512 and out["neffs"][p["calls"][0]["neff"]] == "neff/prefill_256c_p512/kernel.neff"
+    q = out["programs"]["mixed:8@p1024"]
+    assert q["paged_kv"] == {"heads": 1, "page_size": 16, "prior": 1024, "chunk": 256}
+    assert out["neffs"][q["calls"][0]["neff"]] == "neff/mixed_256_p1024/kernel.neff"
+    assert "decode:1@p512" not in out["programs"] and not any(k.endswith(f"@p{1 << 20}") for k in out["programs"])
+    assert out["programs"]["prefill:256"]["paged_kv"]["prior"] == dev.CTX_TP4 - 256  # the full-context program stays
+
+
+def test_decode_ctx_variants():
+    m = {"programs": {"decode:8": {"calls": [{"neff": "step_tp", "ranks": 8, "bind": {}}],
+                                   "paged_kv": {"heads": 1, "page_size": 16}},
+                      "prefill:1": {"same_as": "decode:1"}},
+         "neffs": {"step_tp": "neff/step_tp/kernel.neff"}}
+    half = dev.CTX_TP4 // 2
+    out = dev.add_decode_ctx_variants(m, (half, dev.CTX_TP4, 100))
+    p = out["programs"][f"decode:8@c{half}"]
+    assert p["paged_kv"] == {"heads": 1, "page_size": 16, "ctx": half}
+    assert out["neffs"][p["calls"][0]["neff"]] == f"neff/step_tp_c{half}/kernel.neff"
+    assert sorted(out["programs"]) == ["decode:8", f"decode:8@c{half}", "prefill:1"]
+
+
+def test_chunked_prefill_source():
+    import pytest
+    pytest.importorskip("nkilib")
+    from engines.qwen3_8b.kernels import prefill_tp4 as P
+    src = P.prefill_source(256, 2, 8, 151936, 513, 4096, 3840)
+    assert "P.configure(256, 2, 8, 151936, 513, 4096, 3840)" in src
+    assert "def prefill(tokens," in src and "w_down, prior_rows, prior_len, last_row, k_cache_0," in src
+    assert "prior_rows=prior_rows, prior_len=prior_len, last_row=last_row)" in src
+    assert "prior_rows" not in P.prefill_source(256, 2, 8, 151936, 513, 4096)
+
+
 def test_add_prefill_replaces_old_prefill_programs():
     m = _decode_manifest()
     m["programs"]["prefill:64"] = {"same_as": "decode:1"}

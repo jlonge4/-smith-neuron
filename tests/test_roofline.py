@@ -130,20 +130,20 @@ def test_attribute_profile_by_source_file():
     e = entitle(camp.programs()[("decode", 1)], camp.hw, {"kv_len": 2048})
     q_gate_up = next(n for n in e.nodes if n.node == "l0.gate_up").cost.q_bytes()
     nkl = "/site-packages/nkilib/core/mlp/mlp_tkg/"
-    rows = [  # two gate_up instructions spanning 0..900 us, one unmapped rmsnorm row, one NaN-bytes row
+    rows = [  # two gate_up instructions spanning 0..1900 us, one unmapped rmsnorm row, one NaN-bytes row
         {"start_ts": 0.0, "end_ts": 400e3, "nki_source_location": nkl + "mlp_tkg_gate_up_projection.py:10",
          "hbm_read_bytes": q_gate_up / 2},
-        {"start_ts": 500e3, "end_ts": 900e3, "nki_source_location": nkl + "mlp_tkg_gate_up_projection.py:20",
+        {"start_ts": 1500e3, "end_ts": 1900e3, "nki_source_location": nkl + "mlp_tkg_gate_up_projection.py:20",
          "hbm_read_bytes": q_gate_up / 2},
         {"start_ts": 0.0, "end_ts": 5e3, "nki_source_location": nkl + "mlp_tkg_rmsnorm.py:5", "hbm_read_bytes": 0.0},
         {"start_ts": 1.0, "end_ts": 2.0, "nki_source_location": float("nan"), "hbm_read_bytes": float("nan")},
     ]
     g = group_rows(rows, by_source_file({"mlp_tkg_gate_up_projection.py": "l0.gate_up"}))
-    assert set(g) == {"l0.gate_up"} and g["l0.gate_up"]["span_s"] == pytest.approx(900e-6)
-    out = attribute(e, g, camp.hw, 1064e-6, total_hbm_read_bytes=q_gate_up)
+    assert set(g) == {"l0.gate_up"} and g["l0.gate_up"]["span_s"] == pytest.approx(1900e-6)
+    out = attribute(e, g, camp.hw, 2064e-6, total_hbm_read_bytes=q_gate_up)
     r = out["nodes"][0]
-    assert r["node"] == "l0.gate_up" and not r["extra_bytes"] and r["over_2x"]  # 900 us vs a ~311 us floor
-    assert r["GBps"] == pytest.approx(q_gate_up / 900e-6 / 1e9)
+    assert r["node"] == "l0.gate_up" and not r["extra_bytes"] and r["over_2x"]  # 1900 us vs a floor under 700 us at the campaign roof
+    assert r["GBps"] == pytest.approx(q_gate_up / 1900e-6 / 1e9)
     assert out["unattributed_hbm_read_MB"] == pytest.approx(0.0)
     with pytest.raises(KeyError):
         attribute(e, {"l0.nope": g["l0.gate_up"]}, camp.hw, 1e-3)
@@ -155,3 +155,28 @@ def test_engine_profile_map_names_real_nodes():
     camp = load(Path(__file__).resolve().parents[1] / "campaigns" / "qwen3-8b-latency", hardware="trn2-lnc1", tp=1)
     nodes = {n.name for n in camp.programs()[("decode", 1)].nodes}
     assert set(LAYER0.values()) <= nodes
+
+
+def test_feasibility_flags_target_below_floor():
+    from usmith.entitle import feasibility
+    assert feasibility(6.18e-3, 8.0e-3)["reachable_by_tuning"]
+    r = feasibility(6.18e-3, 6.01e-3)
+    assert not r["reachable_by_tuning"] and "BELOW" in r["verdict"]
+
+
+def test_roof_above_spec_share_is_flagged(tmp_path):
+    import json
+
+    from usmith.hw import get_hardware
+    f = tmp_path / "roofs.json"
+    f.write_text(json.dumps({"hardware": "trn2-lnc1", "hbm_bw": 6.48e11}))
+    assert "WARNING" in get_hardware("trn2-lnc1", f).describe()
+    f.write_text(json.dumps({"hardware": "trn2-lnc1", "hbm_bw": 3.11e11}))
+    assert "WARNING" not in get_hardware("trn2-lnc1", f).describe()
+
+
+def test_chunked_prefill_drops_a_context_long_bucket():
+    from engines.qwen3_8b import device as dv
+    m = dv.add_prefill_tp4({"neffs": {}, "programs": {}}, (256, 1024, dv.CTX_TP4), chunked=True)
+    assert dv.CTX_TP4 not in m["prefill_buckets"] and {256, 1024} <= set(m["prefill_buckets"])
+    assert all(p["paged_kv"]["prior"] > 0 for k, p in m["programs"].items() if k.startswith("prefill:"))
