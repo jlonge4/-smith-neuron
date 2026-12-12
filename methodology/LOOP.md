@@ -8,6 +8,10 @@ and this file, then continue from STATUS.
 * Reread `GOAL.md` (the fixed definition of success), `STATUS.md` (plan, current best, open directions)
   and the last 20 entries of `TACTICS.md`.
 * `usmith tactic search <campaign> <keyword>` before proposing anything similar to past work.
+* **First iteration of a campaign only:** measure the roof on the target with every core loaded at once
+  (`scripts/probe/hbm_roof.py` on all cores; a one-core roof overstated a TP8 floor by 2x), then compare
+  each GOAL number with its floor from `usmith entitle`. A goal below its floor cannot be reached by
+  tuning: write that under "Questions for the human" in STATUS before any optimization work.
 
 ## 1. Measure where the time goes (profile selectively, at the level you look for a gain)
 * **Request path:** queueing, scheduling, prefill, decode steps, host vs exec per step
@@ -20,6 +24,15 @@ and this file, then continue from STATUS.
   `neuron-nki-profile-querying`, `neuron-explorer-profile-schema`; for the baselines,
   `neuron-framework-profiling-vllm-neuron` and `neuron-framework-profile-analysis-vllm-neuron`.
 * **Kernel:** the engine timeline inside one kernel (TE / VE / ACT / GpSimd / DMA rows).
+* **Per layer, in isolation:** compile the step with N and 2N layers at the served per-rank shapes
+  and time both; (t(2N) - t(N)) / N is the per-layer time and the rest is fixed cost (prep, head, launch).
+  A short build compiles and times in about a minute, so test kernel changes here, not through the
+  server. Profile the 2N build and read one middle layer: the weight-DMA timeline (each weight's load
+  window and GB/s), the windows where no weight DMA runs, and what runs on the critical path in those
+  windows (collectives, norms, HBM round trips between kernels).
+* **Check attribution against Q before choosing a target.** A node whose bytes read exceed its Q is
+  mis-attributed or does extra traffic. In a fused build, a later kernel's reads can carry an earlier
+  kernel's source locations (a head's weight reads showed up under the QKV kernel).
 
 ## 2. Entitle and attribute (methodology/ENTITLEMENT.md)
 * `usmith entitle <campaign> --phase decode --bucket B --kv-len L --node-times nodes_us.json`
@@ -86,6 +99,15 @@ and this file, then continue from STATUS.
 * Make one change per measurement. Use the same cores, buckets, SDK and benchmark config as the
   baseline row you compare against.
 * The baselines must be tuned honestly (see GOAL.md). A win over a mis-configured baseline is not a win.
+* **Stop rule:** after three directions in a row that each move the step by less than run-to-run spread,
+  stop proposing; re-profile, re-rank the gaps and write the new ranking to STATUS first.
+* Cap a flag or argument sweep at five settings per node unless the profile names the loss each one
+  removes. Read where a flag is used in the source before measuring it: several library flags were not
+  on the call path at all (no-ops).
+* Correctness checks cover every batch size and program the server runs, plus a batched-vs-alone
+  greedy comparison. B=1 checks passed while a B=8 layout bug produced wrong text.
+* Every long device command runs under a timeout, and a watcher flags a log that stops changing.
+  A first collective execution can hang for its bootstrap timeout without failing.
 
 ## Prove small, tune, then scale
 
