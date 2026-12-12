@@ -331,8 +331,8 @@ def _tp_all_reduce_sbuf(x_local, replica_group, name, keep_sbuf=False):
     return out
 
 
-ATTN_OUT_SBUF = AR_SBUF and os.environ.get("USMITH_ATTN_OUT_SBUF", "0") == "1"  # attention output stays in SBUF for the all-reduce
-MLP_OUT_SBUF = RESID_SBUF and os.environ.get("USMITH_MLP_OUT_SBUF", "0") == "1"  # MLP output stays in SBUF for the all-reduce
+ATTN_OUT_SBUF = AR_SBUF and os.environ.get("USMITH_ATTN_OUT_SBUF", "1") == "1"  # attention output stays in SBUF for the all-reduce
+MLP_OUT_SBUF = RESID_SBUF and os.environ.get("USMITH_MLP_OUT_SBUF", "1") == "1"  # MLP output stays in SBUF for the all-reduce
 
 
 def _mlp_sbuf_all_reduce_residual(mo_sb, h1, replica_group, i):
