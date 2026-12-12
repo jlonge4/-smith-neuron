@@ -559,14 +559,21 @@ impl NrtExecutor {
             programs.push(load_program(&names[&i], plan, &neffs, &resident, start_core)?);
         }
         let mut prefill_prior: HashMap<usize, usize> = HashMap::new();
+        let mut mixed_prior: Option<usize> = None;
         for ((ph, b), v) in &index {
-            if *ph != Phase::Prefill {
-                continue;
-            }
             for &i in v {
-                if let Some(kv) = plans[i].paged_kv.as_ref() {
-                    let e = prefill_prior.entry(*b).or_insert(0);
-                    *e = (*e).max(kv.prior);
+                let Some(kv) = plans[i].paged_kv.as_ref() else { continue };
+                match ph {
+                    // prefill:1 runs the decode NEFF, which attends through the block tables: any start fits
+                    Phase::Prefill if *b == 1 => {
+                        prefill_prior.insert(1, usize::MAX);
+                    }
+                    Phase::Prefill => {
+                        let e = prefill_prior.entry(*b).or_insert(0);
+                        *e = (*e).max(kv.prior);
+                    }
+                    Phase::Mixed => mixed_prior = Some(mixed_prior.unwrap_or(0).max(kv.prior)),
+                    Phase::Decode => {}
                 }
             }
         }
@@ -579,6 +586,7 @@ impl NrtExecutor {
             prefill_back_pad: m.prefill_back_pad,
             mixed_chunk: m.mixed_chunk,
             prefill_prior,
+            mixed_prior,
         };
         Ok((
             NrtExecutor {

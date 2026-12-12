@@ -37,6 +37,9 @@ pub struct ModelInfo {
     /// can attend to. A bucket that is absent attends to no prefix: it only runs chunks that start at 0.
     #[serde(default)]
     pub prefill_prior: std::collections::HashMap<usize, usize>,
+    /// Largest cached prefix any mixed program variant can attend to (None: no mixed program).
+    #[serde(default)]
+    pub mixed_prior: Option<usize>,
 }
 
 pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {

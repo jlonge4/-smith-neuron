@@ -126,7 +126,8 @@ async fn main() -> Result<()> {
     )
     .with_back_pad(info.prefill_back_pad)
     .with_mixed(info.mixed_chunk)
-    .with_prefill_prior(info.prefill_prior.clone());
+    .with_prefill_prior(info.prefill_prior.clone())
+    .with_mixed_prior(info.mixed_prior);
     let log = engine.log.clone();
     let (tx, rx) = mpsc::channel::<Cmd>();
     let worker = std::thread::Builder::new()

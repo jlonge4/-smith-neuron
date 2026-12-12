@@ -166,6 +166,7 @@ pub struct Engine {
     /// Chunk rows of the mixed program (`Phase::Mixed`, bucket = largest decode bucket), if any.
     mixed_chunk: Option<usize>,
     prefill_prior: HashMap<usize, usize>,
+    mixed_prior: Option<usize>,
     pages: PageAllocator,
     waiting: VecDeque<Request>,
     running: Vec<Request>,
@@ -212,6 +213,7 @@ impl Engine {
             back_pad: false,
             mixed_chunk: None,
             prefill_prior: HashMap::new(),
+            mixed_prior: None,
             waiting: VecDeque::new(),
             running: Vec::new(),
             next_rid: 0,
@@ -238,6 +240,13 @@ impl Engine {
     /// Prefill bucket -> largest cached prefix it can attend to (`ModelInfo::prefill_prior`).
     pub fn with_prefill_prior(mut self, prior: HashMap<usize, usize>) -> Self {
         self.prefill_prior = prior;
+        self
+    }
+
+    /// Largest cached prefix the mixed program can attend to (`ModelInfo::mixed_prior`). A chunk that starts
+    /// beyond it runs as a prefill step instead.
+    pub fn with_mixed_prior(mut self, prior: Option<usize>) -> Self {
+        self.mixed_prior = prior;
         self
     }
 
@@ -529,6 +538,9 @@ impl Engine {
         let ps = self.lay.page_size;
         let mpp = self.lay.max_pages_per_seq;
         let bmax = *self.decode_buckets.last().unwrap();
+        if self.mixed_prior.is_some_and(|p| self.waiting.front().unwrap().prefilled > p) {
+            return Ok(None); // the mixed program cannot attend to this chunk's prefix: prefill_step takes it
+        }
         let mut batch: Vec<usize> = Vec::with_capacity(self.running.len());
         for (idx, r) in self.running.iter_mut().enumerate() {
             let need = r.kv_len() + 1;
@@ -804,6 +816,23 @@ mod tests {
         let pre: Vec<(usize, i32)> = l.iter().filter(|c| c.0 == Phase::Prefill).map(|c| (c.1, c.3[0])).collect();
         assert_eq!(pre, vec![(16, 0), (8, 16), (4, 24), (4, 28)]);
         assert_eq!(e.completed.len(), 1);
+    }
+
+    #[test]
+    fn a_chunk_past_the_mixed_buffer_runs_as_a_prefill_step() {
+        let (e, log) = engine(vec![1, 2], vec![4, 8]);
+        let mut e = e
+            .with_mixed(Some(4))
+            .with_prefill_prior(HashMap::from([(4, 28), (8, 24)]))
+            .with_mixed_prior(Some(4));
+        e.submit(vec![1, 2], 8, true, None).unwrap(); // A: decodes while B prefills
+        e.submit((1..=14).collect(), 1, true, None).unwrap(); // B: chunks at 0 and 4 fit mixed, 8 does not
+        e.run_until_idle(200).unwrap();
+        let l = log.lock().unwrap();
+        assert!(l.iter().filter(|c| c.0 == Phase::Mixed).all(|c| c.3[0] <= 4));
+        assert!(l.iter().any(|c| c.0 == Phase::Prefill && c.1 == 8 && c.3[0] == 8));
+        assert_eq!(e.completed.len(), 2);
+        assert_eq!(e.free_pages(), 15);
     }
 
     #[test]
