@@ -1,5 +1,6 @@
 """The Qwen3-8B device step kernels (see engines/qwen3_8b/device.py). Neuron host only: imports nki."""
 
+import importlib
 import os
 from contextlib import contextmanager
 
@@ -7,23 +8,32 @@ import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
-import nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention_block_tkg as _ga_mod
 from nkilib.core.max.cascaded_max import cascaded_max
 from nkilib.core.mlp import mlp as M
 from nkilib.core.qkv import qkv as Q
 from nkilib.core.utils.allocator import SbufManager
 from nkilib.experimental.misc.gather import gather
 from nkilib.experimental.transformer import attention_block_tkg as A
-from nkilib.models.gpt_oss.c128_giga_kernel.core.utils import dma_names as _dm
-from nkilib.models.gpt_oss.c128_giga_kernel.core.utils.dma_names import (
-    set_dma_name_scope,
-)
-from nkilib.models.gpt_oss.c128_giga_kernel.experimental.trace_caches import (
-    reset_trace_state,
-)
-from nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer import (
-    attention_block_tkg as GA,
-)
+
+# The giga-kernel fork that provides attention_block_tkg. USMITH_GIGA picks another self-contained fork package
+# (e.g. c1024_giga_kernel from upstream nki-library) for isolated A/B builds; the default is the image's c128.
+GIGA = os.environ.get("USMITH_GIGA", "c128_giga_kernel")
+_pkg = f"nkilib.models.gpt_oss.{GIGA}"
+_ga_mod = importlib.import_module(f"{_pkg}.experimental.transformer.attention_block_tkg")
+GA = _ga_mod
+_dm = importlib.import_module(f"{_pkg}.core.utils.dma_names")
+set_dma_name_scope = _dm.set_dma_name_scope
+try:
+    reset_trace_state = importlib.import_module(f"{_pkg}.experimental.trace_caches").reset_trace_state
+except ImportError:  # forks without trace_caches: clear their trace-scoped module caches and FIFOs by name
+    _att_mod = importlib.import_module(f"{_pkg}.core.attention.attention_tkg")
+
+    def reset_trace_state():
+        for mod in (_att_mod, _ga_mod):
+            for name, val in vars(mod).items():
+                if name.startswith("_") and name.upper() == name and isinstance(val, (dict, list)) and any(t in name for t in ("CACHE", "FIFO", "SCRATCH", "UPFRONT", "CAPTURE")):
+                    val.clear()
+        set_dma_name_scope(None)
 
 
 @contextmanager
