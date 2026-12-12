@@ -417,3 +417,10 @@ Found on the Mac after the pause (no device):
   block length). At B=1 the KV bytes are small enough that 1536 still wins.
 * Issue #3 "logits only for producing rows" is already true: the mixed step's head scores B + 1 rows (the chunk's
   last real row and the decode rows), kernels/mixed_tp.py.
+
+Kernel track (next box, after the merge review): vendor the image's nkilib kernels used by the step (attention_block_tkg
+from c128_giga_kernel, attention_tkg, qkv, mlp, gather and their utils) into engines/qwen3_8b/kernels/vendor; rebuild and
+check a no-op (B=8 c2048 10.95 ms, B=1 c2048 8.82 ms, 2,048-position gate 0.9922); replace the trace-time patches with
+source edits; then specialize largest loss first: weight-load DMA efficiency (about 2 ms below ideal at B=1), all-reduce
+overlap with the next weight prefetch (73 per step, 1.2 to 1.35 ms), 16-token blocks at 1536 context. Upstream main
+(7c9c531) no longer has c128_giga_kernel, so vendoring the image's copy is also what keeps the build reproducible.
