@@ -69,6 +69,9 @@ MAX_POS_TP4 = CTX_TP4
 DECODE_CTX_TP4 = int(os.environ.get("USMITH_DECODE_CTX", str(CTX_TP4)))
 assert DECODE_CTX_TP4 % PAGE_TP4 == 0 and DECODE_CTX_TP4 <= CTX_TP4, "USMITH_DECODE_CTX: page multiple <= context"
 DECODE_PAGES_TP4 = DECODE_CTX_TP4 // PAGE_TP4
+# USMITH_STEP_LAYERS < 36 compiles a short step_tp (same per-rank shapes) for isolated kernel timing; not servable.
+STEP_LAYERS = int(os.environ.get("USMITH_STEP_LAYERS", str(LAYERS)))
+assert 1 <= STEP_LAYERS <= LAYERS, "USMITH_STEP_LAYERS: 1..36"
 
 
 def bf16():
@@ -437,7 +440,7 @@ def _kernel(part, out_dir):
         fn_name = "layers_tp4"
     elif part == "step_tp":
         src = Path(out_dir) / "step_tp_kernel.py"
-        src.write_text(step_source_tp(LAYERS))
+        src.write_text(step_source_tp(STEP_LAYERS))
         mod_name = "qwen3_step_tp_kernel"
         fn_name = "step_tp"
     elif part == "layers_tp4_1L":
@@ -478,7 +481,7 @@ def compile_part(part, out_dir, tp: int = 1):
             args_list = example_args_tp4_1L()
             args_tuple = tuple(args_list)
         elif part == "step_tp":
-            args_tuple = tuple(example_args_step_tp())
+            args_tuple = tuple(example_args_step_tp(STEP_LAYERS))
         else:
             args_tuple = tuple(example_args(part, MAX_POS_TP4))
         per_rank = [(args_tuple, {}) for _ in range(TP4)]
