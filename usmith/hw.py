@@ -150,7 +150,6 @@ TRN2_LNC2 = Hardware(
 
 # Trainium3, LNC=1. Published per-chip ceilings / 8 cores (equal shares):
 # 671 TFLOP/s bf16 and 4.9 TB/s HBM per chip -> 83.875 TFLOP/s, 612.5 GB/s.
-# A profiled host reported a 2.4 GHz TE clock (vs 2.56 implied): measure.
 TRN3_LNC1 = Hardware(
     name="trn3-lnc1",
     lnc=1,
