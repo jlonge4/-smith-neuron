@@ -155,3 +155,21 @@ def test_engine_profile_map_names_real_nodes():
     camp = load(Path(__file__).resolve().parents[1] / "campaigns" / "qwen3-8b-latency", hardware="trn2-lnc1", tp=1)
     nodes = {n.name for n in camp.programs()[("decode", 1)].nodes}
     assert set(LAYER0.values()) <= nodes
+
+
+def test_feasibility_flags_target_below_floor():
+    from usmith.entitle import feasibility
+    assert feasibility(6.18e-3, 8.0e-3)["reachable_by_tuning"]
+    r = feasibility(6.18e-3, 6.01e-3)
+    assert not r["reachable_by_tuning"] and "BELOW" in r["verdict"]
+
+
+def test_roof_above_spec_share_is_flagged(tmp_path):
+    import json
+
+    from usmith.hw import get_hardware
+    f = tmp_path / "roofs.json"
+    f.write_text(json.dumps({"hardware": "trn2-lnc1", "hbm_bw": 6.48e11}))
+    assert "WARNING" in get_hardware("trn2-lnc1", f).describe()
+    f.write_text(json.dumps({"hardware": "trn2-lnc1", "hbm_bw": 3.11e11}))
+    assert "WARNING" not in get_hardware("trn2-lnc1", f).describe()

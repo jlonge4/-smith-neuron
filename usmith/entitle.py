@@ -206,3 +206,14 @@ def attribute(ent: Entitlement, groups: dict, hw, measured_step: float,
 def dump(ent: Entitlement, path) -> None:
     with open(path, "w") as f:
         json.dump(ent.to_dict(), f, indent=2)
+
+
+def feasibility(floor_s: float, target_s: float) -> dict:
+    """Compare a goal step time with its entitled floor. A target below the floor cannot be reached by
+    tuning at the same bytes and FLOPs per step: it needs fewer bytes (lower precision, several tokens per
+    weight read) or more hardware, which are goal changes for the human (methodology/LOOP.md step 0)."""
+    ok = target_s >= floor_s
+    return {"floor_ms": floor_s * 1e3, "target_ms": target_s * 1e3, "reachable_by_tuning": ok,
+            "target_over_floor": target_s / floor_s,
+            "verdict": ("target at or above the floor" if ok else
+                        "target BELOW the floor: unreachable by tuning; raise it with the human before optimizing")}

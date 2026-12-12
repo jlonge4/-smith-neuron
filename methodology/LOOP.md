@@ -10,7 +10,7 @@ and this file, then continue from STATUS.
 * `usmith tactic search <campaign> <keyword>` before proposing anything similar to past work.
 * **First iteration of a campaign only:** measure the roof on the target with every core loaded at once
   (`scripts/probe/hbm_roof.py` on all cores; a one-core roof overstated a TP8 floor by 2x), then compare
-  each GOAL number with its floor from `usmith entitle`. A goal below its floor cannot be reached by
+  each GOAL number with its floor (`usmith entitle ... --target-ms <goal step ms>`). A goal below its floor cannot be reached by
   tuning: write that under "Questions for the human" in STATUS before any optimization work.
 
 ## 1. Measure where the time goes (profile selectively, at the level you look for a gain)

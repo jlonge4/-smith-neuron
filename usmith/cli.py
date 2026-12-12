@@ -43,6 +43,9 @@ def cmd_entitle(a):
     print(c.hw.describe())
     print(e.report())
     print(f"  => decode ceiling {1/e.floor_ideal:.1f} tok/s per request" if a.phase == "decode" else "")
+    if a.target_ms:
+        from .entitle import feasibility
+        print(json.dumps(feasibility(e.floor_ideal, a.target_ms * 1e-3), indent=2))
     if a.measured_us or a.node_times:
         nt = None
         if a.node_times:
@@ -122,6 +125,7 @@ def main(argv=None):
     e.add_argument("--measured-us", type=float)
     e.add_argument("--node-times", help="JSON {node: microseconds} from the profile")
     e.add_argument("--json")
+    e.add_argument("--target-ms", type=float, help="goal step time: report whether it is at or above the floor")
     e.add_argument("--hardware", help="usmith.hw name, overriding campaign.yaml (e.g. trn2-lnc1)")
     e.add_argument("--tp", type=int, help="TP degree, overriding the campaign layout")
     e.set_defaults(fn=cmd_entitle)
