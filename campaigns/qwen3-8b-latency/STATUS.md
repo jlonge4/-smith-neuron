@@ -380,7 +380,7 @@ New box (same image), rebuilt from the recipe above.
   so the B=1 bound is at least 5.3 ms at spec (measured below: 6.18 ms) plus collectives. Stream probe (load + sum, 512 MiB per core): 224 GB/s on 1
   core, 213 GB/s per core with all 8 at once (1.70 TB/s total), limited by the kernel, not HBM. An 8-core copy
   probe is needed to replace roofs.json.
-* Reference caches persist in /home/jlongen/usmith-cache (ref64.json, ref512hf.json).
+* Reference logits caches (ref64.json, ref512hf.json) are kept off the repo with the box scripts.
 * 8-core copy probe (512 MiB HBM->HBM per core): 1 core 1.724 ms (622 GB/s read + write), 2 cores of a pair
   3.358 ms (320 GB/s each), 4 cores 3.367 ms, 8 cores 3.447 ms (311 GB/s each, 2.49 TB/s for the chip). A core's
   bandwidth halves when its HBM pair neighbor is busy. roofs.json now holds 311 GB/s. Decode floor at TP8, B=1,
@@ -396,9 +396,8 @@ New box (same image), rebuilt from the recipe above.
 ## Paused 2026-12-11 18:25 UTC until next week (box stopped)
 
 Branch `chunked-prefill`. Not merged to main yet: GOAL's fresh-subagent review has not run.
-On a new box: copy /home/jlongen/usmith-cache/{rb.sh,recall.py,batch_check.py,vb_main.py,bounds.py,cc36.py} to
-/ustore/ssd/jlongen and run rb.sh (about 25 min of compiles), then copy ref64.json and ref512hf.json from the
-same folder so the gates skip the reference build. The vllm bench venv needs `transformers<4.57` with vllm 0.11.0.
+On a new box: rebuild the engine (about 25 min of compiles) and restore the cached reference logits so the
+gates skip the reference build. The vllm bench venv needs `transformers<4.57` with vllm 0.11.0.
 Next, in order:
 1. Fresh-subagent review of chunked-prefill, `usmith gates` on the box, then merge to main if both pass.
 2. The floors say bf16 at one token per step cannot reach the H200 numbers on this chip (6.18 ms floor at c=1
