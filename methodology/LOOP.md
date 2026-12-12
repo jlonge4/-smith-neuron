@@ -25,11 +25,13 @@ and this file, then continue from STATUS.
   `neuron-framework-profiling-vllm-neuron` and `neuron-framework-profile-analysis-vllm-neuron`.
 * **Kernel:** the engine timeline inside one kernel (TE / VE / ACT / GpSimd / DMA rows).
 * **Per layer, in isolation:** compile the step with N and 2N layers at the served per-rank shapes
-  and time both; (t(2N) - t(N)) / N is the per-layer time and the rest is fixed cost (prep, head, launch).
+  and time both; `usmith timeline --layers N t_N t_2N` gives the per-layer time and the fixed cost
+  (prep, head, launch). Every engine provides this short-step build from its first fused step on
+  (the Qwen3 engine: `USMITH_STEP_LAYERS=<n>` on `compile step_tp`).
   A short build compiles and times in about a minute, so test kernel changes here, not through the
   server. Profile the 2N build and read one middle layer: the weight-DMA timeline (each weight's load
   window and GB/s), the windows where no weight DMA runs, and what runs on the critical path in those
-  windows (collectives, norms, HBM round trips between kernels).
+  windows (collectives, norms, HBM round trips between kernels): `usmith timeline --profile-dir <parquet>`.
 * **Check attribution against Q before choosing a target.** A node whose bytes read exceed its Q is
   mis-attributed or does extra traffic. In a fused build, a later kernel's reads can carry an earlier
   kernel's source locations (a head's weight reads showed up under the QKV kernel).

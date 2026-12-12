@@ -84,6 +84,28 @@ def search(campaign: str | Path, term: str = "", category: str | None = None, ou
         yield e
 
 
+STOP_AFTER = 3
+
+
+def unkept_streak(campaign: str | Path) -> int:
+    """Number of most recent entries in a row whose outcome is not "kept" (the stop rule in
+    methodology/LOOP.md: at STOP_AFTER, re-profile and re-rank the gaps before the next direction)."""
+    n = 0
+    for e in reversed(list(read(campaign))):
+        if e.get("outcome") == "kept":
+            break
+        n += 1
+    return n
+
+
+def stop_message(campaign: str | Path) -> str | None:
+    n = unkept_streak(campaign)
+    if n < STOP_AFTER:
+        return None
+    return (f"STOP RULE: the last {n} directions were not kept. Re-profile the current best build, re-rank the "
+            "gaps and write the new ranking to STATUS before proposing another direction (methodology/LOOP.md).")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="usmith tactic")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -110,6 +132,9 @@ def main(argv=None):
                 metric=args.metric, before=args.before, after=args.after, entitlement=args.entitlement,
                 lesson=args.lesson, evidence=args.evidence, commit=args.commit)
         print(json.dumps(e))
+        msg = stop_message(args.campaign)
+        if msg:
+            print(msg)
     else:
         for e in search(args.campaign, args.term, args.category, args.outcome):
             print(f"T{e['id']:03d} [{e['category']}/{e['outcome']}] {e['direction']} :: {e['lesson']}")

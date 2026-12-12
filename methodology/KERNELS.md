@@ -55,6 +55,13 @@ should be vendored: a vendored source edit is visible, testable and diffable; a 
 Arguments and flags come first because they are cheap. When two of them on a node are dropped or
 inconclusive, or the loss is something they cannot reach, go to the vendored copy.
 
+## Engine contract for fast iteration
+
+* A short-step build: the decode step NEFF with N layers instead of all, at the same per-rank shapes,
+  selected at compile time (one knob, documented in the engine's NOTES). It is not servable; it exists so
+  that a kernel change is timed and profiled in about a minute (LOOP.md step 1).
+* A per-rank 1-layer device runner against NumPy for every decode batch size the server runs.
+
 ## Calling convention (needed by `usmith lower`)
 
 ```python
