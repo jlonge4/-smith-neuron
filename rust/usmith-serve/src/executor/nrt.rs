@@ -558,6 +558,18 @@ impl NrtExecutor {
         for (i, plan) in plans.iter().enumerate() {
             programs.push(load_program(&names[&i], plan, &neffs, &resident, start_core)?);
         }
+        let mut prefill_prior: HashMap<usize, usize> = HashMap::new();
+        for ((ph, b), v) in &index {
+            if *ph != Phase::Prefill {
+                continue;
+            }
+            for &i in v {
+                if let Some(kv) = plans[i].paged_kv.as_ref() {
+                    let e = prefill_prior.entry(*b).or_insert(0);
+                    *e = (*e).max(kv.prior);
+                }
+            }
+        }
         let info = ModelInfo {
             layout: m.layout,
             decode_buckets: m.decode_buckets,
@@ -566,6 +578,7 @@ impl NrtExecutor {
             eos_id: m.eos_id,
             prefill_back_pad: m.prefill_back_pad,
             mixed_chunk: m.mixed_chunk,
+            prefill_prior,
         };
         Ok((
             NrtExecutor {

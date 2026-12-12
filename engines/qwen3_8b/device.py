@@ -817,6 +817,9 @@ def add_prefill_tp4(manifest: dict, buckets=PREFILL_BUCKETS_TP4, chunked=False) 
     """Point the manifest's prefill buckets at the prefill NEFFs (neff/prefill_<C>/kernel.neff). Decode
     programs and resident weights are unchanged; prefill:1 keeps running through the decode NEFF.
     `chunked`: every bucket is a chunked NEFF; the engine back-pads and splits long prompts into chunks."""
+    if chunked:  # a chunk as long as the context has no prefix buffer (and no last_row input): drop it
+        buckets = tuple(b for b in buckets if prefill_prior(b, True) > 0)
+        assert buckets, "chunked prefill needs a bucket shorter than the context"
     m = dict(manifest)
     m["neffs"] = {**m["neffs"], **{f"prefill_{b}": f"neff/prefill_{b}/kernel.neff" for b in buckets}}
     # prefill:1 (one token through the decode NEFF) only exists with a B=1 decode program: a B-row decode

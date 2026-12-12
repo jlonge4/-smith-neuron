@@ -33,6 +33,10 @@ pub struct ModelInfo {
     /// Chunk rows of the mixed:B program (continuous batching), if the manifest has one.
     #[serde(default)]
     pub mixed_chunk: Option<usize>,
+    /// Chunked prefill buckets -> the largest cached prefix (prior positions) any variant of that bucket
+    /// can attend to. A bucket that is absent attends to no prefix: it only runs chunks that start at 0.
+    #[serde(default)]
+    pub prefill_prior: std::collections::HashMap<usize, usize>,
 }
 
 pub fn eos_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {

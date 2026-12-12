@@ -173,3 +173,10 @@ def test_roof_above_spec_share_is_flagged(tmp_path):
     assert "WARNING" in get_hardware("trn2-lnc1", f).describe()
     f.write_text(json.dumps({"hardware": "trn2-lnc1", "hbm_bw": 3.11e11}))
     assert "WARNING" not in get_hardware("trn2-lnc1", f).describe()
+
+
+def test_chunked_prefill_drops_a_context_long_bucket():
+    from engines.qwen3_8b import device as dv
+    m = dv.add_prefill_tp4({"neffs": {}, "programs": {}}, (256, 1024, dv.CTX_TP4), chunked=True)
+    assert dv.CTX_TP4 not in m["prefill_buckets"] and {256, 1024} <= set(m["prefill_buckets"])
+    assert all(p["paged_kv"]["prior"] > 0 for k, p in m["programs"].items() if k.startswith("prefill:"))

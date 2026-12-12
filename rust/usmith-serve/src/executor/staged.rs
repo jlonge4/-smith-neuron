@@ -79,7 +79,8 @@ impl PagedKv {
     /// Whether this program can run a step whose chunk starts at `start` (cached prefix) and whose
     /// decode rows sit at positions up to `max_decode_pos`.
     pub fn fits(&self, start: i32, max_decode_pos: i32) -> bool {
-        (self.prior == 0 || self.prior >= start.max(0) as usize)
+        // prior 0: no cached prefix, so only a chunk that starts at position 0 fits
+        self.prior >= start.max(0) as usize
             && (self.ctx == 0 || self.ctx > max_decode_pos.max(0) as usize)
     }
 }
@@ -328,6 +329,13 @@ pub fn step_input_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_prior_fits_only_a_chunk_at_position_zero() {
+        let kv = PagedKv { heads: 1, page_size: 16, prior: 0, chunk: 0, ctx: 0 };
+        assert!(kv.fits(0, 0));
+        assert!(!kv.fits(1, 0));
+    }
 
     fn progs(json: &str) -> HashMap<String, ProgramSpec> {
         serde_json::from_str(json).unwrap()

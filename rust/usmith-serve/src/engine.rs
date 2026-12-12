@@ -13,7 +13,7 @@
 //! Every step records host time and executor time, so a campaign can see how
 //! much of a step is runtime overhead versus device work (`/stats`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -165,6 +165,7 @@ pub struct Engine {
     back_pad: bool,
     /// Chunk rows of the mixed program (`Phase::Mixed`, bucket = largest decode bucket), if any.
     mixed_chunk: Option<usize>,
+    prefill_prior: HashMap<usize, usize>,
     pages: PageAllocator,
     waiting: VecDeque<Request>,
     running: Vec<Request>,
@@ -210,6 +211,7 @@ impl Engine {
             eos_id,
             back_pad: false,
             mixed_chunk: None,
+            prefill_prior: HashMap::new(),
             waiting: VecDeque::new(),
             running: Vec::new(),
             next_rid: 0,
@@ -233,6 +235,21 @@ impl Engine {
     /// Continuous batching: with a mixed program of `chunk` rows, a step with both waiting and running
     /// requests runs every running decode plus the next chunk of the oldest waiting prompt in one
     /// forward pass. Mixed programs take back-padded chunks, so this also turns on `back_pad`.
+    /// Prefill bucket -> largest cached prefix it can attend to (`ModelInfo::prefill_prior`).
+    pub fn with_prefill_prior(mut self, prior: HashMap<usize, usize>) -> Self {
+        self.prefill_prior = prior;
+        self
+    }
+
+    /// The bucket for a chunk of `remaining` prompt tokens that starts at `start`: the smallest bucket that
+    /// holds the rest of the prompt and whose prefix buffer holds `start`; else the largest bucket whose
+    /// buffer holds `start` (the chunk is cut to it). None when no bucket can attend to `start` tokens.
+    fn pick_prefill_bucket(&self, remaining: usize, start: usize) -> Option<usize> {
+        let fits = |b: usize| start == 0 || self.prefill_prior.get(&b).is_some_and(|&p| p >= start);
+        let ok: Vec<usize> = self.prefill_buckets.iter().copied().filter(|&b| fits(b)).collect();
+        ok.iter().copied().find(|&b| b >= remaining).or_else(|| ok.last().copied())
+    }
+
     pub fn with_mixed(mut self, chunk: Option<usize>) -> Self {
         self.mixed_chunk = chunk;
         if chunk.is_some() {
@@ -343,10 +360,30 @@ impl Engine {
     fn prefill_step(&mut self, t0: Instant) -> Result<Option<StepRecord>> {
         let ps = self.lay.page_size;
         let mpp = self.lay.max_pages_per_seq;
+        let (remaining, prefilled, plen) = {
+            let r = self.waiting.front().unwrap();
+            (r.prompt.len() - r.prefilled, r.prefilled, r.prompt.len())
+        };
+        let bucket = if self.prefill_prior.is_empty() {
+            let i = bisect_left(&self.prefill_buckets, remaining).min(self.prefill_buckets.len() - 1);
+            self.prefill_buckets[i]
+        } else {
+            match self.pick_prefill_bucket(remaining, prefilled) {
+                Some(b) => b,
+                None => {
+                    // fail only this request: no program can attend to its cached prefix
+                    let r = self.waiting.pop_front().unwrap();
+                    self.pages.release(&r.pages);
+                    if let Some(s) = &r.sink {
+                        let _ = s.send(Event::Error(format!(
+                            "no prefill bucket attends to a {prefilled}-token cached prefix (prompt {plen} tokens)"
+                        )));
+                    }
+                    return Ok(None);
+                }
+            }
+        };
         let r = self.waiting.front_mut().unwrap();
-        let remaining = r.prompt.len() - r.prefilled;
-        let i = bisect_left(&self.prefill_buckets, remaining).min(self.prefill_buckets.len() - 1);
-        let bucket = self.prefill_buckets[i];
         let n = remaining.min(bucket);
         if !Self::ensure_pages(&mut self.pages, ps, r, r.prefilled + n + 1) {
             return Ok(None); // wait for pages to free up
@@ -753,6 +790,36 @@ mod tests {
         f.submit((1..=11).collect(), 2, true, None).unwrap();
         f.run_until_idle(100).unwrap();
         assert_eq!(e.completed[0].1, f.completed[0].1);
+        assert_eq!(e.free_pages(), 15);
+    }
+
+    #[test]
+    fn prefill_bucket_follows_the_chunk_start() {
+        // bucket 16 holds only a 12-token prefix: a chunk starting at 16 must not take it
+        let (e, log) = engine(vec![1], vec![4, 8, 16]);
+        let mut e = e.with_back_pad(true).with_prefill_prior(HashMap::from([(4, 28), (8, 20), (16, 12)]));
+        e.submit((1..=30).collect(), 1, true, None).unwrap();
+        e.run_until_idle(100).unwrap();
+        let l = log.lock().unwrap();
+        let pre: Vec<(usize, i32)> = l.iter().filter(|c| c.0 == Phase::Prefill).map(|c| (c.1, c.3[0])).collect();
+        assert_eq!(pre, vec![(16, 0), (8, 16), (4, 24), (4, 28)]);
+        assert_eq!(e.completed.len(), 1);
+    }
+
+    #[test]
+    fn a_prefix_no_bucket_holds_fails_only_that_request() {
+        let (e, _) = engine(vec![1], vec![4]);
+        let mut e = e.with_back_pad(true).with_prefill_prior(HashMap::from([(4, 0)]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        e.submit((1..=10).collect(), 1, true, Some(tx)).unwrap(); // needs a prefix after its first chunk
+        e.submit(vec![1, 2, 3], 1, true, None).unwrap();
+        e.run_until_idle(100).unwrap();
+        let mut err = false;
+        while let Ok(ev) = rx.try_recv() {
+            err |= matches!(ev, Event::Error(_));
+        }
+        assert!(err);
+        assert_eq!(e.completed.len(), 1); // the short request still finishes
         assert_eq!(e.free_pages(), 15);
     }
 
