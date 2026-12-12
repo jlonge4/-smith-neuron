@@ -331,6 +331,33 @@ def _tp_all_reduce_sbuf(x_local, replica_group, name, keep_sbuf=False):
     return out
 
 
+MLP_OUT_SBUF = RESID_SBUF and os.environ.get("USMITH_MLP_OUT_SBUF", "0") == "1"  # MLP output stays in SBUF for the all-reduce
+
+
+def _mlp_sbuf_all_reduce_residual(mo_sb, h1, replica_group, i):
+    """mo_sb: this rank's MLP partial sum, SBUF [H0, H1, T] with element (p, j, t) = out[t, p * H1 + j]
+    (nkilib mlp_tkg store_output_in_sbuf). Sum it across ranks in SBUF, add the residual h1 (HBM [T, H])
+    and store h_L{i} [T, H]: no HBM store and reload of the partial sum before the collective."""
+    H0, H1, T = 128, H // 128, B
+    assert tuple(mo_sb.shape) == (H0, H1, T), mo_sb.shape
+    s = nl.ndarray((H0, H1 * T), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"mo_L{i}_sb_out")
+    ncc.all_reduce(srcs=[mo_sb.reshape((H0, H1 * T))], dsts=[s], replica_group=replica_group, op=nl.add)
+    r = nl.ndarray((H0, T * H1), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"r_L{i}")  # [H0, T, H1]
+    nisa.dma_copy(dst=r, src=h1.reshape((T, H)).ap(pattern=[[H1, H0], [H, T], [1, H1]], offset=0))
+    o = nl.ndarray((H0, T * H1), dtype=mo_sb.dtype, buffer=nl.sbuf, name=f"o_L{i}")  # [H0, T, H1]
+    for t in range(T):
+        nisa.tensor_tensor(
+            dst=o.ap(pattern=[[T * H1, H0], [1, H1]], offset=t * H1),
+            data1=s.ap(pattern=[[H1 * T, H0], [T, H1]], offset=t),
+            data2=r.ap(pattern=[[T * H1, H0], [1, H1]], offset=t * H1),
+            op=nl.add,
+        )
+    hn = nl.ndarray((B, H), dtype=mo_sb.dtype, buffer=nl.hbm, name=f"h_L{i}")
+    nisa.dma_copy(dst=hn.ap(pattern=[[H1, H0], [H, T], [1, H1]], offset=0),
+                  src=o.ap(pattern=[[T * H1, H0], [H1, T], [1, H1]], offset=0))
+    return hn
+
+
 def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
                       ln1, wqkv, q_norm, k_norm, wo, ln2, w_gate, w_up, w_down,
                       k_cache, v_cache, replica_group, h_private=False):
@@ -393,8 +420,10 @@ def decoder_layer_tp4(i, h, pos_ids, cos, sin, block_tables, mask, kv_rows,
         mo, h1 = M.mlp(
             a_total.reshape((B, 1, H)), w_gate[i], w_up[i], w_down[i], ln2[i],
             fused_add_tensor=hp.reshape((B, 1, H)), store_fused_add_result=True,
-            normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm,
+            normalization_type=M.NormType.RMS_NORM, eps=EPS, sbm=mlp_sbm, store_output_in_sbuf=MLP_OUT_SBUF,
         )
+    if MLP_OUT_SBUF:
+        return _mlp_sbuf_all_reduce_residual(mo, h1, replica_group, i)
     if AR_SBUF:
         mo_total = (_tp_all_reduce_sbuf(mo.reshape((B, H)), replica_group, f"mo_L{i}", keep_sbuf=True) if RESID_SBUF
                     else _tp_all_reduce(mo.reshape((B, H)), replica_group, f"mo_L{i}"))
