@@ -227,3 +227,10 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: pred 5-12 us/layer, got 12.5 us/layer at B=1 (step NEFF 8.68 -> 8.23 ms) and 7 us/layer at B=8 (10.71 -> 10.46 ms). Server decode exec p50 8040 us. Floor 6.18 ms: 1.30x
 - lesson: Both SBUF handoffs together: B=1 step 8.83 -> 8.23 ms (-6.8%), B=8 10.93 -> 10.46 ms (-4.3%). c=8: 88.56 -> 92.18 tok/s per user p50, 691 -> 719 tok/s, TTFT p90 0.150 s unchanged. Gates unchanged: forced 0.9922 over 2048 positions (16 near-ties), 0.9883 over 256, recall 4/4, batched vs alone differs on 2 of 8 (was 3). Before numbers are T033 on another box; same-box control pending.
 - evidence: `bench/tp8_sbuf_c1_isl1024_osl512_r1.jsonl`, `bench/tp8_sbuf_c8_isl1024_osl512_r1.jsonl`, `bench/tp8_sbuf_isl1024_stats.json`
+
+## T037 [serving] 512-token mixed chunk (mixed:8 at C=512, with a 1024-position prefix variant) instead of 256: one chunk plus 8 decode rows per mixed step -- **kept**
+- when: 2026-12-12T04:03:10+00:00, commit `510c39f`
+- c=8 TTFT p90 s (ISL 1024 / OSL 512, 300 s): 0.1496 -> 0.1301 (-13.0%)
+- entitlement: lab (neuron-sched-lab) predicted TTFT 20-30% lower and ITL p99 up; got TTFT p90 -13% (0.150 -> 0.130 s) and per-user tok/s +2% (92.2 -> 94.0); mixed step p50 43.4 ms vs about 30 ms at 256
+- lesson: Two runs agree (94.0/94.0 tok/s p50, 0.130/0.130 s TTFT p90, 735/736 tok/s, 432 requests each) against 92.2 / 0.150 s / 719 at 256 on the same engine and box. Recall 2/2 at 3500 and 1000 tokens; batched-vs-alone not rerun on this build. Fewer mixed steps per prompt (2 instead of 4 at ISL 1024) outweigh the longer step.
+- evidence: `bench/tp8_m512_c8_isl1024_osl512_r1.jsonl`, `bench/tp8_m512_c8_isl1024_osl512_r2.jsonl`, `bench/tp8_m512_isl1024_stats.json`, `bench/tp8_sbuf_c8_isl1024_osl512_r1.jsonl`

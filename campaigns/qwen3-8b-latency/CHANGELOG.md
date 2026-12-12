@@ -3,6 +3,18 @@
 Numbers from earlier builds, moved out of the README. The newest results are in the README; the reason for
 each change is in `TACTICS.md` and the details in `STATUS.md`.
 
+## 2026-12-12 512-token mixed chunk (T037)
+
+Same engine and box, c=8, ISL 1024 / OSL 512, 300 s per run.
+
+| build | per-user tok/s p50 | TTFT p90 | output tok/s | runs |
+|---|---|---|---|---|
+| T037: mixed chunk 512 | 94.0 / 94.0 | 0.130 / 0.130 s | 735 / 736 | 2 |
+| T036: mixed chunk 256 | 92.2 | 0.150 s | 719 | 1 |
+| control (T033 decode NEFFs, chunk 256) | 88.7 | 0.150 s | 692 | 1 |
+
+Same-box control at c=1 for T036: 115.4 -> 124.4 tok/s p90.
+
 ## 2026-12-12 Attention and MLP all-reduce inputs in SBUF (T035, T036)
 
 TP8, LNC1, ISL 1024 / OSL 512, `usmith bench`, 300 s per run. 36-layer step NEFF (nrt_time_tp, same box): B=1

@@ -439,3 +439,7 @@ overlap with the next weight prefetch (73 per step, 1.2 to 1.35 ms), 16-token bl
   with dangling pointers (execute returns `Result`, so no known trigger).
 * Next: all-reduce contention with weight prefetch (about 20 us per layer), wqkv/wo load rate, 512-token
   mixed chunk (running), B=16.
+* T037: the mixed program is built at C=512 (`compile-mixed-tp4 512`, plus `--prior 1024` for the short-prefix
+  variant; manifest `add_mixed_tp4(m, out, 512)`). c=8: TTFT p90 0.150 -> 0.130 s, 92.2 -> 94.0 tok/s per user,
+  719 -> 735 tok/s (2 runs). Open: batched-vs-alone check on the 512 build. Same-box controls for T036:
+  c=1 115.4 -> 124.4 tok/s p90, c=8 88.7 -> 92.2 tok/s per user.

@@ -24,11 +24,11 @@ correctness checks and next steps: `campaigns/qwen3-8b-latency/STATUS.md`; every
 | workload (ISL / OSL, concurrency) | time per output token | TTFT p90 | output tok/s (all users) | runs |
 |---|---|---|---|---|
 | 1024 / 512, c=1 | 8.04 ms (124 tok/s) | 0.065 s | 123 | 1 |
-| 1024 / 512, c=8, continuous batching | 10.8 ms (92.2 tok/s per user) | 0.150 s | 719 | 1 |
+| 1024 / 512, c=8, continuous batching | 10.6 ms (94.0 tok/s per user) | 0.130 s | 735 | 2 |
 | 3500 / 512, c=1 | 9.19 ms (108 tok/s) | 0.215 s | 108 | 1 |
 
 Config: TP8 at LNC1 (all 8 physical cores of a trn2.3xlarge), the whole decode step in one NEFF, 4096-token
-context, with a second decode NEFF that reads only the first 2048 positions of the KV cache while every row fits. At c=8, prefill runs in 256-token chunks inside the same step as the running decodes, and new
+context, with a second decode NEFF that reads only the first 2048 positions of the KV cache while every row fits. At c=8, prefill runs in 512-token chunks inside the same step as the running decodes, and new
 requests join as slots free; a lone prompt of up to 1024 tokens prefills in one step. Every run is a ~300 s `usmith bench` run (`campaigns/qwen3-8b-latency/bench/`).
 
 Measured on the previous build (T033) with vLLM's own client (`vllm bench serve`, random 1024 in / 256 out, 2 runs each): median TPOT
