@@ -3,6 +3,16 @@
 Numbers from earlier builds, moved out of the README. The newest results are in the README; the reason for
 each change is in `TACTICS.md` and the details in `STATUS.md`.
 
+## 2026-12-12 Attention and MLP all-reduce inputs in SBUF (T035, T036)
+
+TP8, LNC1, ISL 1024 / OSL 512, `usmith bench`, 300 s per run. 36-layer step NEFF (nrt_time_tp, same box): B=1
+8.83 -> 8.23 ms, B=8 10.93 -> 10.46 ms.
+
+| build | c=1 per-user tok/s p50 / p90 / TTFT p90 | c=8 per-user tok/s p50 / TTFT p90 / output tok/s |
+|---|---|---|
+| T036: + SBUF all-reduce inputs | 124.6 / 124.4 / 0.065 s | 92.2 / 0.150 s / 719 |
+| T033 (previous box) | 115.3 / - / 0.065 s | 88.6 / 0.150 s / 691 |
+
 ## 2026-12-11 Decode context variants (T033)
 
 TP8, LNC1, ISL 1024 / OSL 512, `usmith bench`, 300 s per run, same box for both rows.

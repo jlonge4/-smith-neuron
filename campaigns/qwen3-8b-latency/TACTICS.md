@@ -213,3 +213,17 @@ measurement and the lesson. Read it before proposing anything.
 - entitlement: 0.4 to 0.6 ms launch per step (T024) minus T030's 0.18 ms
 - lesson: Deadlocks on the first request: the first execution of a collectives NEFF runs the 8-rank CCOM bootstrap inside each rank's execute, and with one thread scheduling ranks in turn rank 0 waits in CommInitRankDev for ranks that are never scheduled (bootstrap timeout warnings for 100 min, no tokens). Fix to try: run each NEFF's first execution through the rank threads, then switch to nrta. Not measured.
 - evidence: `serve_nrta.log: CCOM WARN Timeout waiting for incoming connection (waited 3840 sec), 8-rank bootstrap`, `bench/tp8_nrta_ab_pool_c1_isl1024_osl256.jsonl (pool baseline): interactivity p50 115.35`
+
+## T035 [kernel] MLP all-reduce input stays in SBUF (nkilib mlp store_output_in_sbuf; USMITH_MLP_OUT_SBUF): no HBM store and reload of the partial sum before the collective -- **kept**
+- when: 2026-12-12T03:36:46+00:00, commit `c1eead6`
+- TP8 36-layer step NEFF ms (nrt_time_tp, median of 3 x 30): 8.83 -> 8.69 (-1.6%)
+- entitlement: pred ~15 us/layer (17 us from MLP end to all-reduce start in the profile), got 4 us/layer at B=1 and 6 us/layer at B=8 (B=8 10.93 -> 10.71 ms): the all-reduce now starts 3.5 us after the MLP but takes 24.5 instead of 13 us because the next layer's weight prefetch (9.4 MB) runs beside it
+- lesson: The MLP output in SBUF is [B, H] (column-tiled down projection), not [128, H/128, T]. Collectives slow from 8-11 us to 21-33 us when weight loads run beside them; removing a round trip before a collective moves part of the saving into the collective. 1-layer check vs NumPy unchanged (rel 0.0054).
+- evidence: `iso builds mo_b{1,8}_L{2,4,36} vs base, nrt_time_tp`
+
+## T036 [kernel] Attention all-reduce input stays in SBUF (giga-kernel attention_block_tkg out_in_sb; USMITH_ATTN_OUT_SBUF), on top of the MLP change; both default on -- **kept**
+- when: 2026-12-12T03:36:46+00:00, commit `76365e5`
+- c=1 p90 interactivity tok/s (ISL 1024 / OSL 512, 300 s): 115.31 -> 124.41 (+7.9%)
+- entitlement: pred 5-12 us/layer, got 12.5 us/layer at B=1 (step NEFF 8.68 -> 8.23 ms) and 7 us/layer at B=8 (10.71 -> 10.46 ms). Server decode exec p50 8040 us. Floor 6.18 ms: 1.30x
+- lesson: Both SBUF handoffs together: B=1 step 8.83 -> 8.23 ms (-6.8%), B=8 10.93 -> 10.46 ms (-4.3%). c=8: 88.56 -> 92.18 tok/s per user p50, 691 -> 719 tok/s, TTFT p90 0.150 s unchanged. Gates unchanged: forced 0.9922 over 2048 positions (16 near-ties), 0.9883 over 256, recall 4/4, batched vs alone differs on 2 of 8 (was 3). Before numbers are T033 on another box; same-box control pending.
+- evidence: `bench/tp8_sbuf_c1_isl1024_osl512_r1.jsonl`, `bench/tp8_sbuf_c8_isl1024_osl512_r1.jsonl`, `bench/tp8_sbuf_isl1024_stats.json`

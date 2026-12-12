@@ -43,6 +43,8 @@ device; activations pass between NEFFs in shared device buffers.
 | v1 mega, TP1 1 core (not the TP4 config) | (this commit) | 42200 | 23826 (measured roof, LNC1) | 22.78 (2 repeats: 22.78, 22.79) | 44.9 |
 | v2 TP4 LNC1, 4 cores: decode 36 layers in one NEFF, prefill one NEFF per bucket | 03331ca | 18300 | 5930 (`usmith entitle --tp 4`) | 54.33 (1 run, 32 requests) | 0.106 (ISL 1024) |
 | v2 TP4 LNC1, 4096-token context, ISL 3500 / OSL 512 | e08d451 | 18823 | 5930 | 53.04 (1 run, 31 requests) | 0.368 (ISL 3500; prefill step 366.6 ms at C=3584) |
+| v8 TP8 LNC1: v7 + decode context 2048 + attention and MLP all-reduce inputs in SBUF (T033, T035, T036), ISL 1024 / OSL 512 | 76365e5 | 8040 | 6179 (`usmith entitle --tp 8`, 311 GB/s all-core roof) | 124.41 (1 run; p50 124.60) | 0.065 (ISL 1024); c=8: 92.2 tok/s p50, 0.150 s TTFT p90, 719 tok/s |
+| (rows below: floors computed with the old one-core 648 GB/s roof; at 311 GB/s the TP8 floor is 6179 us) | | | | | |
 | v7 TP8 LNC1 (chunked-prefill): v6 + persistent rank threads + 1024-token chunk bucket, ISL 1024 / OSL 512 | fa8bd3b | 8702 | 2981 (`usmith entitle --tp 8`) | 114.83 (1 run; p50 115.11) | 0.066 (ISL 1024); c=8: 79.0 tok/s p50, 0.150 s TTFT p90, 618 tok/s |
 | v6 TP8 LNC1, v5 + SBUF residual add + no hp copy, ISL 1024 / OSL 512 | 225193a | 8869 | 2981 (`usmith entitle --tp 8`) | 112.40 (median of 3: 109.99, 112.40, 112.45) | 0.065 (ISL 1024) |
 | v5 TP8 LNC1, one NEFF per step + SBUF all-reduce, 4096-token context, ISL 3500 / OSL 512 | b4cf6de | 9188 | 2981 (`usmith entitle --tp 8`) | 107.22 (1 run, 61 requests) | 0.215 (ISL 3500) |
@@ -423,3 +425,17 @@ check a no-op (B=8 c2048 10.95 ms, B=1 c2048 8.82 ms, 2,048-position gate 0.9922
 source edits; then specialize largest loss first: weight-load DMA efficiency (about 2 ms below ideal at B=1), all-reduce
 overlap with the next weight prefetch (73 per step, 1.2 to 1.35 ms), 16-token blocks at 1536 context. Upstream main
 (7c9c531) no longer has c128_giga_kernel, so vendoring the image's copy is also what keeps the build reproducible.
+
+## 2026-12-12 SBUF all-reduce inputs (T035, T036), review fixes
+
+* Per-layer isolation (`USMITH_STEP_LAYERS`, `usmith timeline`) found two HBM round trips per layer before
+  the all-reduces. nkilib options removed both: MLP `store_output_in_sbuf`, attention `out_in_sb`. 36-layer
+  step: B=1 8.83 -> 8.23 ms, B=8 10.93 -> 10.46 ms. c=1 124.4 tok/s p90 (was 115.3), c=8 92.2 tok/s per user
+  and 719 tok/s (was 88.6 and 691). Gates unchanged (forced 0.9922 over 2048, recall 4/4).
+* Fresh-subagent review of everything not on main: fixed prefill bucket choice by chunk start (a long
+  prompt could fail every request), prefix-0 chunked buckets, and mixed chunks past the mixed prefix buffer.
+  Known, not fixed: the opt-in `USMITH_NRTA` path returns after a 60 s timeout while the device may still
+  write its return slots (T034 dropped that path); a panic in rank 0 of `RankPool::run` could leave workers
+  with dangling pointers (execute returns `Result`, so no known trigger).
+* Next: all-reduce contention with weight prefetch (about 20 us per layer), wqkv/wo load rate, 512-token
+  mixed chunk (running), B=16.
